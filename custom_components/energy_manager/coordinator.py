@@ -763,16 +763,27 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if budget_updated:
                     self._locked_consumer_budget_kw = effective_budget_kw
                 learned_map = self.consumer_learner.get_learned_kw()
-                # Target / turn-on pool: auto-control enabled only.
-                # Full consumer list stays in consumers_ordered so turn-offs still apply
-                # when auto control is off.
-                consumer_list_for_target = cycle_active_consumer_ids
+                # Auto-control off → exclude from target, turn-ons, and wasting turn-offs.
+                consumer_list = cycle_active_consumer_ids
+                currently_on = {
+                    eid
+                    for eid in consumer_list
+                    if (st := self.hass.states.get(eid)) is not None and st.state == "on"
+                }
+                solar_kw = float(self.model.solar_production_kw)
+                house_kw = float(self.model.house_consumption_kw)
+                max_dis_kw = float(self.model.max_battery_discharge_kw)
                 learned_target = select_learned_consumers(
-                    consumer_list_for_target,
+                    consumer_list,
                     learned_map,
                     effective_budget_kw,
                     budget_ceilings.discharge_kw,
                     marginal,
+                    solar_production_kw=solar_kw,
+                    house_consumption_kw=house_kw,
+                    battery_discharge_kw=discharge_kw,
+                    max_battery_discharge_kw=max_dis_kw,
+                    currently_on=currently_on,
                 )
                 pv_guard: list[float] = []
                 time_guard: list[str] = []
@@ -789,7 +800,7 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     )
                 learned_target = trim_learned_consumers_for_very_low_horizon(
                     learned_target,
-                    consumer_list_for_target,
+                    consumer_list,
                     learned_map,
                     marginal,
                     now_local=dt_util.now(),
@@ -798,18 +809,26 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     very_low_percent=float(BATTERY_SOC_VERY_LOW_PERCENT),
                     target_full_percent=float(EOD_BATTERY_TARGET_PLANNING_PERCENT),
                     max_charge_kw=float(self.model.max_battery_charge_kw),
-                    max_discharge_kw=float(self.model.max_battery_discharge_kw),
+                    max_discharge_kw=max_dis_kw,
                     baseline_hourly_kw=list(self.model.baseline_hourly_kw),
                     pv_kw_slots=pv_guard,
                     time_iso_slots=time_guard,
                     hours_until_first_pv=float(self.model.hours_until_first_pv),
+                    solar_production_kw=solar_kw,
+                    house_consumption_kw=house_kw,
+                    currently_on=currently_on,
                 )
                 wasting_context = WastingContext(
-                    consumers_ordered=consumer_entity_ids,
+                    consumers_ordered=consumer_list,
                     learned_kw=dict(learned_map),
                     learned_target=learned_target,
                     discharge_headroom_kw=budget_ceilings.discharge_kw,
                     marginal_battery_per_kw=marginal,
+                    solar_production_kw=solar_kw,
+                    house_consumption_kw=house_kw,
+                    battery_discharge_kw=discharge_kw,
+                    max_battery_discharge_kw=max_dis_kw,
+                    currently_on=frozenset(currently_on),
                 )
 
             m_dis_ceiling = max(
