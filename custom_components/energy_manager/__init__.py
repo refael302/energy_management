@@ -13,8 +13,10 @@ from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.helpers import config_validation as cv, device_registry as dr, entity_registry as er
 from .const import (
     CONF_CONSUMERS,
+    CONF_CONSUMER_SWITCH_ENTITY_ID,
     DOMAIN,
     NAME,
+    RUNTIME_OPTION_KEYS,
     SERVICE_CLEAR_INTEGRATION_ALERTS,
     SERVICE_RESET_CONSUMER_LEARN,
 )
@@ -283,6 +285,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             manufacturer=NAME,
         )
     coordinator = EnergyManagerCoordinator(hass, entry)
+    coordinator._last_options = dict(entry.options or {})
     await coordinator.async_config_entry_first_refresh()
     hass.data[DOMAIN][entry.entry_id] = coordinator
 
@@ -308,8 +311,32 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return True
 
 
+def _options_changed_keys(
+    old_options: dict[str, Any], new_options: dict[str, Any]
+) -> set[str]:
+    """Return option keys whose values differ (including nested dicts)."""
+    keys = set(old_options) | set(new_options)
+    return {k for k in keys if old_options.get(k) != new_options.get(k)}
+
+
 async def async_update_options(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Reload the config entry when options change (e.g. new consumers)."""
+    """Reload on real config changes; skip reload for runtime-only toggles."""
+    new_options = dict(entry.options or {})
+    domain_data = hass.data.get(DOMAIN)
+    coord = None
+    if isinstance(domain_data, dict):
+        coord = domain_data.get(entry.entry_id)
+
+    if coord is not None:
+        old_options = getattr(coord, "_last_options", None)
+        if isinstance(old_options, dict):
+            changed = _options_changed_keys(old_options, new_options)
+            if changed and changed.issubset(RUNTIME_OPTION_KEYS):
+                coord._last_options = new_options
+                await coord.async_request_refresh()
+                return
+        coord._last_options = new_options
+
     await hass.config_entries.async_reload(entry.entry_id)
 
 

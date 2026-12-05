@@ -18,6 +18,7 @@ from ..const import (
     CONSUMER_HOUSE_DELTA_FALLBACK_SEC,
     CONSUMER_HOUSE_DELTA_MAX_SAMPLES,
     CONSUMER_HOUSE_DELTA_MIN_GUARD_SEC,
+    CONSUMER_LEARN_MIN_ACTIVE_SECONDS,
     CONSUMER_LEARN_MIN_SAMPLES,
     CONSUMER_LEARN_SPREAD_MAX,
 )
@@ -29,6 +30,16 @@ _LOGGER = logging.getLogger(__name__)
 
 LEARN_SOURCE_POWER_SENSOR = "power_sensor"
 LEARN_SOURCE_HOUSE_DELTA = "house_delta"
+
+
+def expose_learned_kw(metrics: dict[str, dict[str, float]]) -> dict[str, float]:
+    """Return only consumers with a meaningful learned active average (not placeholder 0)."""
+    out: dict[str, float] = {}
+    for eid, m in metrics.items():
+        kw = float(m.get("energy_per_hour_active_avg_kwh") or 0.0)
+        if kw >= CONSUMER_ACTIVE_POWER_THRESHOLD_KW:
+            out[eid] = round(kw, 3)
+    return out
 
 
 def _load_max_power_kw_from_stored(m: dict[str, Any]) -> float:
@@ -174,10 +185,7 @@ class ConsumerLearner:
                     await self._store.async_save(self._persist_dict())
 
     def get_learned_kw(self) -> dict[str, float]:
-        return {
-            eid: round(float(m.get("energy_per_hour_active_avg_kwh") or 0.0), 3)
-            for eid, m in self._runtime.metrics.items()
-        }
+        return expose_learned_kw(self._runtime.metrics)
 
     def get_unmeasurable(self) -> set[str]:
         return set(self._runtime.unmeasurable)
@@ -190,9 +198,10 @@ class ConsumerLearner:
 
     def get_pending_counts(self) -> dict[str, int]:
         """Collected house-delta samples per consumer still in learning (not stabilizing wait)."""
+        learned = self.get_learned_kw()
         out: dict[str, int] = {}
         for eid, samples in self._runtime.house_delta_samples.items():
-            if eid not in self._runtime.metrics and eid not in self._runtime.unmeasurable:
+            if eid not in learned and eid not in self._runtime.unmeasurable:
                 n = len(samples)
                 if n:
                     out[eid] = n
@@ -208,7 +217,7 @@ class ConsumerLearner:
         return {eid: dict(vals) for eid, vals in self._runtime.metrics.items()}
 
     def is_learned(self, entity_id: str) -> bool:
-        return entity_id in self._runtime.metrics
+        return entity_id in self.get_learned_kw()
 
     def is_unmeasurable(self, entity_id: str) -> bool:
         return entity_id in self._runtime.unmeasurable
@@ -254,21 +263,32 @@ class ConsumerLearner:
 
     def _finalize_hour(self) -> bool:
         changed = False
-        for eid, metric in self._runtime.metrics.items():
+        tracked = (
+            set(self._runtime.metrics)
+            | set(self._runtime.expected_seconds)
+            | set(self._runtime.active_seconds)
+        )
+        for eid in tracked:
+            act_s = float(self._runtime.active_seconds.get(eid, 0.0))
             exp_s = float(self._runtime.expected_seconds.get(eid, 0.0))
-            if exp_s > 0:
+            active_avg = 0.0
+            if act_s >= CONSUMER_LEARN_MIN_ACTIVE_SECONDS:
+                act_kwh = float(self._runtime.active_kwh_sum.get(eid, 0.0))
+                active_avg = act_kwh * 3600.0 / act_s
+            # Only create/update a metric once we have a real active average.
+            if active_avg >= CONSUMER_ACTIVE_POWER_THRESHOLD_KW:
+                metric = self._ensure_metric(eid)
+                if abs(active_avg - float(metric.get("energy_per_hour_active_avg_kwh", 0.0))) > 1e-6:
+                    metric["energy_per_hour_active_avg_kwh"] = round(active_avg, 4)
+                    changed = True
+            metric = self._runtime.metrics.get(eid)
+            if metric is not None and exp_s > 0:
                 exp_kwh = float(self._runtime.expected_kwh_sum.get(eid, 0.0))
                 latest = exp_kwh * 3600.0 / exp_s
                 if abs(latest - float(metric.get("energy_per_hour_latest_kwh", 0.0))) > 1e-6:
                     metric["energy_per_hour_latest_kwh"] = round(latest, 4)
                     changed = True
-            act_s = float(self._runtime.active_seconds.get(eid, 0.0))
-            if act_s > 0:
-                act_kwh = float(self._runtime.active_kwh_sum.get(eid, 0.0))
-                active_avg = act_kwh * 3600.0 / act_s
-                if abs(active_avg - float(metric.get("energy_per_hour_active_avg_kwh", 0.0))) > 1e-6:
-                    metric["energy_per_hour_active_avg_kwh"] = round(active_avg, 4)
-                    changed = True
+            # Never overwrite a prior non-zero active avg with idle-hour zeros.
         self._runtime.expected_kwh_sum.clear()
         self._runtime.expected_seconds.clear()
         self._runtime.active_kwh_sum.clear()
@@ -288,6 +308,9 @@ class ConsumerLearner:
         async with self._lock:
             if fingerprint != self._runtime.fingerprint:
                 return
+            # Unavailable / missing power reading — do not invent 0 kW samples.
+            if power_kw is None:
+                return
             hour_key = now_local.strftime("%Y-%m-%dT%H")
             changed = False
             if self._runtime.hour_key is None:
@@ -295,23 +318,51 @@ class ConsumerLearner:
             elif self._runtime.hour_key != hour_key:
                 changed = self._finalize_hour() or changed
                 self._runtime.hour_key = hour_key
-            metric = self._ensure_metric(consumer_entity_id)
             self._runtime.learn_source.setdefault(
                 consumer_entity_id, LEARN_SOURCE_POWER_SENSOR
             )
-            p = max(0.0, float(power_kw or 0.0))
-            if p > float(metric.get("max_power_kw", 0.0)):
+            p = max(0.0, float(power_kw))
+            metric = self._runtime.metrics.get(consumer_entity_id)
+            if metric is not None and p > float(metric.get("max_power_kw", 0.0)):
                 metric["max_power_kw"] = round(p, 3)
                 changed = True
+            elif metric is None and p >= CONSUMER_ACTIVE_POWER_THRESHOLD_KW:
+                # Defer metric creation until finalize has enough active seconds;
+                # still track a provisional max once we promote.
+                pass
             dt_h = max(0.0, float(dt_seconds)) / 3600.0
             if expected_on:
                 self._runtime.expected_kwh_sum[consumer_entity_id] += p * dt_h
-                self._runtime.expected_seconds[consumer_entity_id] += max(0.0, float(dt_seconds))
+                self._runtime.expected_seconds[consumer_entity_id] += max(
+                    0.0, float(dt_seconds)
+                )
             if p >= CONSUMER_ACTIVE_POWER_THRESHOLD_KW:
                 self._runtime.active_kwh_sum[consumer_entity_id] += p * dt_h
-                self._runtime.active_seconds[consumer_entity_id] += max(0.0, float(dt_seconds))
+                self._runtime.active_seconds[consumer_entity_id] += max(
+                    0.0, float(dt_seconds)
+                )
+                # Promote early if already past the active-time floor within this hour.
+                act_s = float(self._runtime.active_seconds.get(consumer_entity_id, 0.0))
+                if act_s >= CONSUMER_LEARN_MIN_ACTIVE_SECONDS:
+                    act_kwh = float(
+                        self._runtime.active_kwh_sum.get(consumer_entity_id, 0.0)
+                    )
+                    active_avg = act_kwh * 3600.0 / act_s
+                    if active_avg >= CONSUMER_ACTIVE_POWER_THRESHOLD_KW:
+                        metric = self._ensure_metric(consumer_entity_id)
+                        if p > float(metric.get("max_power_kw", 0.0)):
+                            metric["max_power_kw"] = round(p, 3)
+                        if abs(
+                            active_avg
+                            - float(metric.get("energy_per_hour_active_avg_kwh", 0.0))
+                        ) > 1e-6:
+                            metric["energy_per_hour_active_avg_kwh"] = round(
+                                active_avg, 4
+                            )
+                            changed = True
             if changed:
                 _LOGGER.debug("Consumer sensor learn updated for %s", consumer_entity_id)
+                metric = self._runtime.metrics.get(consumer_entity_id) or {}
                 await async_log_event(
                     self.hass,
                     self._entry_id,
@@ -321,7 +372,7 @@ class ConsumerLearner:
                     f"Updated metrics for {consumer_entity_id}",
                     {
                         "entity_id": consumer_entity_id,
-                        "max_power_kw": str(metric["max_power_kw"]),
+                        "max_power_kw": str(metric.get("max_power_kw", 0.0)),
                     },
                 )
                 await self._store.async_save(self._persist_dict())

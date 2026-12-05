@@ -27,13 +27,17 @@ from ..const import (
     OPEN_METEO_HOURLY,
 )
 from ..integration_log import async_log_event
+from .pv_azimuth import ui_azimuth_to_pvlib
 
 _LOGGER = logging.getLogger(__name__)
+
+# Re-export for callers/tests that historically imported from this module.
+__all__ = ["ForecastEngine", "SolarForecast", "StringConfig", "ui_azimuth_to_pvlib"]
 
 
 @dataclass
 class StringConfig:
-    """One PV string: size (kW), tilt (°), azimuth (°)."""
+    """One PV string: size (kW), tilt (°), azimuth in pvlib degrees (0=North)."""
 
     system_size_kw: float
     tilt: float
@@ -248,13 +252,18 @@ class ForecastEngine:
             StringConfig(
                 system_size_kw=float(s.get("system_size_kw", DEFAULT_SYSTEM_SIZE_KW)),
                 tilt=float(s.get("tilt", DEFAULT_TILT)),
-                azimuth=float(s.get("azimuth", DEFAULT_AZIMUTH)),
+                # Config/UI store 0=South; pvlib needs 0=North.
+                azimuth=ui_azimuth_to_pvlib(float(s.get("azimuth", DEFAULT_AZIMUTH))),
             )
             for s in (strings or [])
         ]
         if not self.strings:
             self.strings = [
-                StringConfig(DEFAULT_SYSTEM_SIZE_KW, DEFAULT_TILT, DEFAULT_AZIMUTH)
+                StringConfig(
+                    DEFAULT_SYSTEM_SIZE_KW,
+                    DEFAULT_TILT,
+                    ui_azimuth_to_pvlib(DEFAULT_AZIMUTH),
+                )
             ]
         self._last: SolarForecast | None = None
         # Last successful hourly series (after PR, before inverter) for disk cache

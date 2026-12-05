@@ -15,7 +15,9 @@ from ..const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
-FORECAST_DISK_CACHE_VERSION = 1
+FORECAST_DISK_CACHE_VERSION = 2
+# Bumped with azimuth UI→pvlib conversion so stale wrong-azimuth series are discarded.
+_FORECAST_AZIMUTH_CONVENTION = "ui_south_zero_v1"
 
 
 def forecast_config_fingerprint(config: dict[str, Any]) -> str:
@@ -27,6 +29,7 @@ def forecast_config_fingerprint(config: dict[str, Any]) -> str:
         "lon": config.get(CONF_LONGITUDE),
         "strings": config.get(CONF_STRINGS),
         "pr": config.get(CONF_FORECAST_PR),
+        "azimuth_convention": _FORECAST_AZIMUTH_CONVENTION,
     }
     raw = json.dumps(payload, sort_keys=True, default=str).encode()
     return hashlib.sha256(raw).hexdigest()[:24]

@@ -84,6 +84,7 @@ from .const import (
     MIN_EFFECTIVE_MAX_BATTERY_POWER_KW,
     NIGHT_BRIDGE_HOURS_BEFORE_SUNRISE,
     EMERGENCY_SAVING_BULK_INTERVAL_SEC,
+    SENSORS_STALE_ALERT_TICKS,
     SYSTEM_MODE_EMERGENCY_SAVING,
     SYSTEM_MODE_NORMAL_WASTING_DWELL_SEC,
     SYSTEM_MODE_SAVING,
@@ -112,25 +113,30 @@ from .integration_log import async_log_event
 _LOGGER = logging.getLogger(__name__)
 
 
-def _float_state(hass: HomeAssistant, entity_id: str) -> float:
+def _float_state(hass: HomeAssistant, entity_id: str) -> float | None:
+    """Parse a numeric sensor state; None when missing/unavailable (do not invent 0)."""
+    if not entity_id or not str(entity_id).strip():
+        return None
     state = hass.states.get(entity_id)
     if state is None or state.state in ("unknown", "unavailable", ""):
-        return 0.0
+        return None
     try:
         return float(state.state)
     except (TypeError, ValueError):
-        return 0.0
+        return None
 
 
-def _numeric_sensor_power_kw(hass: HomeAssistant, entity_id: str) -> float:
+def _numeric_sensor_power_kw(hass: HomeAssistant, entity_id: str) -> float | None:
     """Parse a sensor state as power in kW using unit_of_measurement when present."""
+    if not entity_id or not str(entity_id).strip():
+        return None
     state = hass.states.get(entity_id)
     if state is None or state.state in ("unknown", "unavailable", ""):
-        return 0.0
+        return None
     try:
         val = float(state.state)
     except (TypeError, ValueError):
-        return 0.0
+        return None
     uom = str(state.attributes.get("unit_of_measurement") or "").strip().lower()
     if uom in ("kw", "kilowatt", "kilowatts") or uom == str(UnitOfPower.KILO_WATT).lower():
         return max(0.0, val)
@@ -319,6 +325,9 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._integration_alerts: deque[dict[str, Any]] = deque(maxlen=INTEGRATION_ALERTS_MAX)
         self._integration_alert_seq: int = 0
         self._daily_energy = DailyEnergyAccumulator(hass, entry.entry_id)
+        self._last_options: dict[str, Any] = dict(entry.options or {})
+        self._sensors_stale_ticks: int = 0
+        self._sensors_stale_alerted: bool = False
 
     def _apply_normal_wasting_dwell(self, decision: DecisionResult) -> DecisionResult:
         """Hold normal/wasting stable for SYSTEM_MODE_NORMAL_WASTING_DWELL_SEC (0 = off)."""
@@ -436,16 +445,66 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 f"{dt_util.now().strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
             )
             await self._daily_energy.async_ensure_loaded()
-            # 1. Sensor values (power in W -> kW where needed)
+            # 1. Sensor values (power in W -> kW where needed). Missing ≠ 0.
             soc = _float_state(self.hass, self._entity_ids["battery_soc"] or "")
-            battery_power_w = _float_state(self.hass, self._entity_ids["battery_power"] or "")
+            battery_power_w = _float_state(
+                self.hass, self._entity_ids["battery_power"] or ""
+            )
             solar_w = _float_state(self.hass, self._entity_ids["solar"] or "")
             house_w = _float_state(self.hass, self._entity_ids["house"] or "")
 
-            self.model.battery_soc = soc
-            self.model.battery_power_kw = battery_power_w / 1000.0
-            self.model.solar_production_kw = solar_w / 1000.0
-            self.model.house_consumption_kw = house_w / 1000.0
+            missing_core: list[str] = []
+            if soc is None:
+                missing_core.append("battery_soc")
+            if battery_power_w is None:
+                missing_core.append("battery_power")
+            if solar_w is None:
+                missing_core.append("solar")
+            if house_w is None:
+                missing_core.append("house")
+
+            if missing_core:
+                self._sensors_stale_ticks += 1
+                if (
+                    self._sensors_stale_ticks >= SENSORS_STALE_ALERT_TICKS
+                    and not self._sensors_stale_alerted
+                ):
+                    self._sensors_stale_alerted = True
+                    await async_log_event(
+                        self.hass,
+                        self.entry.entry_id,
+                        "WARNING",
+                        "SYSTEM",
+                        "core_sensors_unavailable",
+                        (
+                            "Core sensors unavailable; holding last decision "
+                            f"(missing: {', '.join(missing_core)})"
+                        ),
+                        {
+                            "reason_code": "sensors_unavailable",
+                            "tick_id": tick_id,
+                            "missing": ",".join(missing_core),
+                            "stale_ticks": str(self._sensors_stale_ticks),
+                        },
+                    )
+                prev = dict(self.data) if isinstance(self.data, dict) else {}
+                prev.update(
+                    {
+                        "sensors_ready": False,
+                        "sensors_missing": list(missing_core),
+                        "sensors_stale_ticks": self._sensors_stale_ticks,
+                        **self._integration_alert_data(),
+                    }
+                )
+                return prev
+
+            self._sensors_stale_ticks = 0
+            self._sensors_stale_alerted = False
+
+            self.model.battery_soc = float(soc)
+            self.model.battery_power_kw = float(battery_power_w) / 1000.0
+            self.model.solar_production_kw = float(solar_w) / 1000.0
+            self.model.house_consumption_kw = float(house_w) / 1000.0
             current_config = {**self.entry.data, **(self.entry.options or {})}
             consumers_cfg = _normalize_consumers(current_config.get(CONF_CONSUMERS))
 
@@ -496,7 +555,11 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if isinstance(sensor_eid, str) and sensor_eid:
                     p_kw = _numeric_sensor_power_kw(self.hass, sensor_eid)
                     consumer_power_kw[switch_eid] = p_kw
-                    actual_on_map[switch_eid] = p_kw >= CONSUMER_ACTIVE_POWER_THRESHOLD_KW
+                    actual_on_map[switch_eid] = (
+                        None
+                        if p_kw is None
+                        else p_kw >= CONSUMER_ACTIVE_POWER_THRESHOLD_KW
+                    )
                 else:
                     consumer_power_kw[switch_eid] = None
                     actual_on_map[switch_eid] = None
@@ -1281,6 +1344,9 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "decision": decision,
                 "forecast_available": forecast_available,
                 "forecast_from_cache": getattr(forecast, "from_cache", False),
+                "sensors_ready": True,
+                "sensors_missing": [],
+                "sensors_stale_ticks": 0,
                 "battery_soc": soc,
                 "battery_power_kw": self.model.battery_power_kw,
                 "solar_production_kw": self.model.solar_production_kw,

@@ -104,6 +104,10 @@ CONSUMER_HOUSE_DELTA_FALLBACK_SEC = 120.0
 CONSUMER_LEARN_SPREAD_MAX = 0.10
 # Wait for house sensor to publish a new state after turn_on
 CONSUMER_LEARN_TIMEOUT_SEC = 120.0
+# Power-sensor learn: require this much active draw time before exposing as learned kW
+CONSUMER_LEARN_MIN_ACTIVE_SECONDS = 300.0
+# Core sensors unavailable for this many coordinator ticks → integration alert
+SENSORS_STALE_ALERT_TICKS = 3
 
 # Update interval for coordinator (seconds)
 UPDATE_INTERVAL = 30
@@ -195,6 +199,17 @@ CONF_MANUAL_STRATEGY_OVERRIDE = "manual_strategy_override"
 CONF_CONSUMER_CYCLE_ENABLED = "consumer_cycle_enabled"
 CONF_MANUAL_MODE = "manual_mode"
 CONF_MANUAL_STRATEGY = "manual_strategy"
+# Options that entities flip at runtime — must not trigger full config-entry reload.
+RUNTIME_OPTION_KEYS = frozenset(
+    {
+        CONF_MANUAL_OVERRIDE,
+        CONF_MANUAL_MODE_OVERRIDE,
+        CONF_MANUAL_STRATEGY_OVERRIDE,
+        CONF_MANUAL_MODE,
+        CONF_MANUAL_STRATEGY,
+        CONF_CONSUMER_CYCLE_ENABLED,
+    }
+)
 CONF_LIGHTS_TO_TURN_OFF = "lights_to_turn_off"
 CONF_RECOMMENDED_TO_TURN_OFF = "recommended_to_turn_off"
 CONF_INVERTER_SIZE_KW = "inverter_size_kw"
