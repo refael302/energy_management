@@ -1,6 +1,14 @@
 """Pure math for house-meter delta samples (no Home Assistant imports)."""
 
 
+def ema_active_avg(prior: float, new: float, alpha: float = 0.3) -> float:
+    """Blend a new hourly active average into the learned value (first value taken as-is)."""
+    if prior <= 0.0:
+        return new
+    a = max(0.0, min(1.0, alpha))
+    return prior + a * (new - prior)
+
+
 def relative_spread_kw(samples: list[float]) -> float:
     if len(samples) < 2:
         return 0.0

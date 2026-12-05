@@ -1,7 +1,9 @@
 """Per-consumer auto-control (cycle) helpers.
 
-When auto control is off, the integration does not turn the consumer on or off
-in wasting/normal. Saving / emergency_saving still turn all consumers off.
+When auto control is off, the integration does not turn the consumer on, and does not
+turn it off in wasting/normal (LoadManager skips it via ``cycle_disabled``). Safety
+paths still apply: the discharge-ceiling shed and saving / emergency_saving bulk
+turn-offs may turn it off.
 """
 
 from __future__ import annotations

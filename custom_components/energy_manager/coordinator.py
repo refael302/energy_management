@@ -92,6 +92,8 @@ from .const import (
     CONSUMER_ACTIVE_POWER_THRESHOLD_KW,
     MIN_EFFECTIVE_MAX_BATTERY_POWER_KW,
     NIGHT_BRIDGE_HOURS_BEFORE_SUNRISE,
+    DISCHARGE_SHED_REPEAT_INTERVAL_SEC,
+    INTEGRATION_LOG_DEDUPE_CATEGORIES,
     EMERGENCY_SAVING_BULK_INTERVAL_SEC,
     SENSORS_STALE_ALERT_TICKS,
     SYSTEM_MODE_EMERGENCY_SAVING,
@@ -226,13 +228,17 @@ def _normalize_consumers(raw: Any) -> list[dict[str, str | None]]:
     return out
 
 
+# Missing/invalid sun.sun: assume a long horizon (conservative) instead of 0 (optimistic).
+_SUNSET_UNKNOWN_HOURS = 24.0
+
+
 def _hours_until_sunset(hass: HomeAssistant) -> float:
     sun = hass.states.get("sun.sun")
     if sun is None:
-        return 0.0
+        return _SUNSET_UNKNOWN_HOURS
     next_set = sun.attributes.get("next_setting")
     if next_set is None:
-        return 0.0
+        return _SUNSET_UNKNOWN_HOURS
     try:
         from homeassistant.util import dt as dt_util
         end_ts = dt_util.as_timestamp(next_set)
@@ -240,7 +246,7 @@ def _hours_until_sunset(hass: HomeAssistant) -> float:
         return max(0.0, round((end_ts - now_ts) / 3600, 2))
     except Exception as e:
         _LOGGER.debug("sun sunset: %s", e)
-        return 0.0
+        return _SUNSET_UNKNOWN_HOURS
 
 
 def _hours_until_sunrise(hass: HomeAssistant) -> float:
@@ -327,6 +333,8 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "house": data.get(CONF_HOUSE_CONSUMPTION_SENSOR),
         }
         self._prev_discharge_state: str = ""
+        self._last_discharge_shed_utc: datetime | None = None
+        self._in_update: bool = False
         self._last_decision: Any = None
         self._last_forecast: Any = None
         self._last_forecast_time: datetime | None = None
@@ -392,9 +400,18 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         summary: str,
         context: dict[str, Any],
     ) -> tuple[Any, ...]:
-        """Identity for dedupe: same logical alert is not stored twice while it remains in the deque."""
-        ctx_items = tuple(sorted((k, str(v)) for k, v in sorted(context.items())))
-        return (level, category, event, summary, ctx_items)
+        """Identity for dedupe: (level, category, event, entity_id, reason_code).
+
+        Deliberately excludes tick_id / summary / other volatile context so a repeat of the
+        same logical alert matches.
+        """
+        return (
+            level,
+            category,
+            event,
+            str(context.get("entity_id", "")),
+            str(context.get("reason_code", "")),
+        )
 
     def _integration_alert_fingerprint_stored(self, alert: dict[str, Any]) -> tuple[Any, ...]:
         ctx = alert.get("context")
@@ -430,7 +447,13 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         event = str(record.get("event", ""))
         summary = str(record.get("summary", ""))
         fp = self._integration_alert_fingerprint(level, category, event, summary, ctx)
-        if any(self._integration_alert_fingerprint_stored(a) == fp for a in self._integration_alerts):
+        # Dedupe only against the most recent alert, and only for throttled categories —
+        # never ACTION/MODE (each real on/off or mode flip must surface).
+        if (
+            category in INTEGRATION_LOG_DEDUPE_CATEGORIES
+            and self._integration_alerts
+            and self._integration_alert_fingerprint_stored(self._integration_alerts[-1]) == fp
+        ):
             return
         self._integration_alert_seq += 1
         full: dict[str, Any] = {
@@ -443,7 +466,12 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "seq": self._integration_alert_seq,
         }
         self._integration_alerts.append(full)
-        self.async_set_updated_data({**(self.data or {}), **self._integration_alert_data()})
+        # Mid-tick: the tick result already carries the alert data; avoid a data rewrite
+        # (and full listener fan-out) per alert.
+        if not self._in_update:
+            self.async_set_updated_data(
+                {**(self.data or {}), **self._integration_alert_data()}
+            )
         from .telegram_bridge import schedule_ops_log_telegram
 
         schedule_ops_log_telegram(self.hass, self.entry.entry_id, full)
@@ -459,6 +487,14 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         _LOGGER.debug("Consumer learn scheduling hook called for %s", entity_id)
 
     async def _async_update_data(self) -> dict[str, Any]:
+        """Run one tick; alerts raised mid-tick are batched into the returned data."""
+        self._in_update = True
+        try:
+            return await self._async_update_tick()
+        finally:
+            self._in_update = False
+
+    async def _async_update_tick(self) -> dict[str, Any]:
         """Fetch sensors, forecast, update model, run decision, apply load manager."""
         try:
             tick_id = (
@@ -844,6 +880,17 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.model.discharge_state == "max"
                 and self._prev_discharge_state != "max"
             )
+            if self.model.discharge_state != "max":
+                self._last_discharge_shed_utc = None
+            # Shed on entry, then repeat while discharge stays at max (one consumer per interval).
+            discharge_shed_due = discharge_just_entered_max or (
+                self.model.discharge_state == "max"
+                and (
+                    self._last_discharge_shed_utc is None
+                    or (now_utc - self._last_discharge_shed_utc).total_seconds()
+                    >= DISCHARGE_SHED_REPEAT_INTERVAL_SEC
+                )
+            )
             decision = self.decision_engine.decide(
                 self.model,
                 manual_mode_override=manual_mode_override,
@@ -851,7 +898,7 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 manual_mode=manual_mode,
                 manual_strategy=manual_strategy,
                 cached_strategy=cached_strategy,
-                discharge_just_entered_max=discharge_just_entered_max,
+                discharge_just_entered_max=discharge_shed_due,  # entry edge OR repeat interval
             )
             decision = self._apply_normal_wasting_dwell(decision)
             self._last_decision = decision
@@ -930,7 +977,8 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     now_local=dt_util.now(),
                     soc_percent=float(soc),
                     capacity_kwh=float(self.model.battery_capacity_kwh),
-                    very_low_percent=float(BATTERY_SOC_VERY_LOW_PERCENT),
+                    # Same planning floor as morning/EOD planning (SSOT), not the raw 15% trigger.
+                    very_low_percent=float(MORNING_TARGET_PLANNING_PERCENT),
                     target_full_percent=float(EOD_BATTERY_TARGET_PLANNING_PERCENT),
                     max_charge_kw=float(self.model.max_battery_charge_kw),
                     max_discharge_kw=max_dis_kw,
@@ -1061,9 +1109,9 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if decision.force_shed_one_consumer:
                 await self.load_manager.discharge_over_limit_turn_off_one(
                     consumer_list_norm,
-                    learned_kw=self.consumer_learner.get_learned_kw(),
                     decision_context=decision_context,
                 )
+                self._last_discharge_shed_utc = now_utc
 
             house_kw_before_load_actions = self.model.house_consumption_kw
             cycle_disabled = frozenset(

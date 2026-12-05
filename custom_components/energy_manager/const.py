@@ -8,10 +8,9 @@ INTEGRATION_LOG_ENABLED = True
 INTEGRATION_LOG_SCHEMA_VERSION = 2
 INTEGRATION_LOG_MAX_BYTES = 2_000_000
 INTEGRATION_LOG_DEDUPE_WINDOW_SEC = 300.0
-# Categories throttled: identical (category,event,entity_id,reason_code) within window
-INTEGRATION_LOG_DEDUPE_CATEGORIES = frozenset(
-    {"FORECAST", "SYSTEM", "ACTION", "LEARN"}
-)
+# Categories throttled: identical (category,event,entity_id,reason_code) within window.
+# ACTION is excluded: every real consumer on/off must be logged.
+INTEGRATION_LOG_DEDUPE_CATEGORIES = frozenset({"FORECAST", "SYSTEM", "LEARN"})
 # Daily ops files older than this many local-calendar days are deleted (0 = disable)
 INTEGRATION_LOG_RETENTION_DAYS = 14
 # Run directory cleanup at most this often per config entry (seconds)
@@ -59,6 +58,8 @@ DISCHARGE_DEADBAND_FRACTION_OF_MAX = 0.05
 # block re-turn-on for this many minutes (anti-flap). Discharge shed uses the same floor.
 CONSUMER_MIN_OFF_MINUTES = 15
 DISCHARGE_SHED_COOLDOWN_SEC = CONSUMER_MIN_OFF_MINUTES * 60
+# While discharge_state stays "max", shed one more consumer at this interval.
+DISCHARGE_SHED_REPEAT_INTERVAL_SEC = 90
 # Extra kW slack when greedy-picking consumers vs discharge headroom (sensor / learn error).
 CONSUMER_DISCHARGE_HEADROOM_SAFETY_KW = 0.25
 

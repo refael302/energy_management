@@ -434,14 +434,8 @@ class LoadManager:
                     cycle_disabled=disabled,
                 )
             else:
-                await self._apply_wasting_fallback(
-                    consumers,
-                    house_consumption_entity_id,
-                    learned_kw={},
-                    cycle_disabled=disabled,
-                    suppress_turn_ons=suppress_wasting_turn_ons,
-                    decision_context=dc,
-                )
+                # Coordinator always supplies a context in wasting mode.
+                _LOGGER.debug("Wasting mode without wasting_context: no action")
         elif system_mode == SYSTEM_MODE_EMERGENCY_SAVING:
             await self._apply_saving(
                 consumers,
@@ -803,6 +797,7 @@ class LoadManager:
             return
         start = self._wasting_turn_on_cursor % n
         acted = False
+        delay_blocked = False
         for k in range(n):
             idx = (start + k) % n
             eid = ordered[idx]
@@ -823,6 +818,7 @@ class LoadManager:
             if self._is_under_turn_on_cooldown(eid, now_utc=now_utc):
                 continue
             if not self._can_turn_on_after_delay(eid, learned_kw):
+                delay_blocked = True
                 continue
             try:
                 await self._turn_on_consumer(eid)
@@ -874,7 +870,9 @@ class LoadManager:
             if self._schedule_consumer_learn:
                 self._schedule_consumer_learn(eid)
             return
-        if not acted:
+        # Do not rotate while the global turn-on delay is the only blocker: otherwise the
+        # cursor drifts every tick during the delay window and skips eligible consumers.
+        if not acted and not delay_blocked:
             self._wasting_turn_on_cursor = (start + 1) % n
 
     def _remember_manual_offs_in_wasting_session(self) -> None:
@@ -886,64 +884,9 @@ class LoadManager:
             if self._consumer_on_or_off(eid) == "off":
                 self._wasting_manual_off_blocked.add(eid)
 
-    async def _apply_wasting_fallback(
-        self,
-        consumers: list[str],
-        house_consumption_entity_id: str | None,
-        learned_kw: dict[str, float],
-        *,
-        suppress_turn_ons: bool = False,
-        decision_context: DecisionContext | None = None,
-        cycle_disabled: frozenset[str] | None = None,
-    ) -> None:
-        """Legacy one-per-delay when no wasting_context provided."""
-        disabled = cycle_disabled or frozenset()
-        if suppress_turn_ons:
-            return
-        now_utc = datetime.now(timezone.utc)
-        self._purge_expired_turn_on_blocks(now_utc)
-        active = [eid for eid in consumers if eid not in disabled]
-        if not active or not self._can_turn_on_after_delay(
-            active[0], learned_kw
-        ):
-            return
-        for entity_id in active:
-            if not self._domain(entity_id):
-                continue
-            on_off = self._consumer_on_or_off(entity_id)
-            if on_off == "on":
-                continue
-            if on_off != "off":
-                self._debug_skip_consumer_not_on_off(entity_id)
-                continue
-            if self._is_under_turn_on_cooldown(entity_id, now_utc=now_utc):
-                continue
-            await self._turn_on_consumer(entity_id)
-            self._last_turn_on_time = datetime.now(timezone.utc)
-            self._last_turn_on_delay_sec = self._delay_seconds_for_entity(
-                entity_id, learned_kw
-            )
-            self._append_managed(entity_id)
-            _LOGGER.debug("Turned on consumer (fallback): %s", entity_id)
-            if decision_context is not None:
-                await self._log_action(
-                    "INFO",
-                    "consumer_turned_on",
-                    _action_summary_entity_on(
-                        decision_context, entity_id, "wasting_fallback"
-                    ),
-                    decision_context.merge_action_context(
-                        reason_code="wasting_fallback", entity_id=entity_id
-                    ),
-                )
-            if self._schedule_consumer_learn:
-                self._schedule_consumer_learn(entity_id)
-            return
-
     async def discharge_over_limit_turn_off_one(
         self,
         consumer_entity_ids: list[str],
-        learned_kw: dict[str, float] | None = None,  # unused; kept for call-site compatibility
         *,
         decision_context: DecisionContext | None = None,
     ) -> None:

@@ -25,7 +25,13 @@ from ..const import (
 from ..integration_log import async_log_event
 from .consumer_learn_cache import create_consumer_learn_store
 from .learn_fingerprints import stale_consumer_ids
-from .house_delta_sample_math import best_triple_from_four, relative_spread_kw as _relative_spread_kw
+from .house_delta_sample_math import (
+    best_triple_from_four,
+    ema_active_avg,
+    relative_spread_kw as _relative_spread_kw,
+)
+
+_ACTIVE_AVG_EMA_ALPHA = 0.3
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -83,6 +89,9 @@ class ConsumerLearnRuntime:
     expected_seconds: dict[str, float] = field(default_factory=lambda: defaultdict(float))
     active_kwh_sum: dict[str, float] = field(default_factory=lambda: defaultdict(float))
     active_seconds: dict[str, float] = field(default_factory=lambda: defaultdict(float))
+    # Learned active avg at the start of the current hour (EMA base; avoids compounding
+    # when the value is refreshed several times within one hour).
+    hour_prior_avg: dict[str, float] = field(default_factory=dict)
     learn_source: dict[str, str] = field(default_factory=dict)
     house_delta_samples: dict[str, list[float]] = field(default_factory=dict)
     unmeasurable: set[str] = field(default_factory=set)
@@ -102,6 +111,7 @@ class ConsumerLearnRuntime:
         """Forget all learned state for these consumer switches only."""
         for eid in entity_ids:
             self.metrics.pop(eid, None)
+            self.hour_prior_avg.pop(eid, None)
             self.learn_source.pop(eid, None)
             self.house_delta_samples.pop(eid, None)
             self.unmeasurable.discard(eid)
@@ -119,6 +129,7 @@ class ConsumerLearnRuntime:
         self.expected_seconds.clear()
         self.active_kwh_sum.clear()
         self.active_seconds.clear()
+        self.hour_prior_avg.clear()
         self.learn_source.clear()
         self.house_delta_samples.clear()
         self.unmeasurable.clear()
@@ -330,6 +341,21 @@ class ConsumerLearner:
             },
         )
 
+    def _blend_active_avg(
+        self, eid: str, metric: dict[str, float], active_avg: float
+    ) -> bool:
+        """EMA the hour's active average into the metric. Returns True if value changed."""
+        prior = self._runtime.hour_prior_avg.setdefault(
+            eid, float(metric.get("energy_per_hour_active_avg_kwh", 0.0) or 0.0)
+        )
+        blended = round(
+            ema_active_avg(prior, active_avg, _ACTIVE_AVG_EMA_ALPHA), 4
+        )
+        if abs(blended - float(metric.get("energy_per_hour_active_avg_kwh", 0.0))) > 1e-6:
+            metric["energy_per_hour_active_avg_kwh"] = blended
+            return True
+        return False
+
     def _finalize_hour(self) -> bool:
         changed = False
         tracked = (
@@ -347,8 +373,7 @@ class ConsumerLearner:
             # Only create/update a metric once we have a real active average.
             if active_avg >= CONSUMER_ACTIVE_POWER_THRESHOLD_KW:
                 metric = self._ensure_metric(eid)
-                if abs(active_avg - float(metric.get("energy_per_hour_active_avg_kwh", 0.0))) > 1e-6:
-                    metric["energy_per_hour_active_avg_kwh"] = round(active_avg, 4)
+                if self._blend_active_avg(eid, metric, active_avg):
                     changed = True
             metric = self._runtime.metrics.get(eid)
             if metric is not None and exp_s > 0:
@@ -362,6 +387,7 @@ class ConsumerLearner:
         self._runtime.expected_seconds.clear()
         self._runtime.active_kwh_sum.clear()
         self._runtime.active_seconds.clear()
+        self._runtime.hour_prior_avg.clear()
         return changed
 
     async def async_record_power_tick(
@@ -421,13 +447,9 @@ class ConsumerLearner:
                         metric = self._ensure_metric(consumer_entity_id)
                         if p > float(metric.get("max_power_kw", 0.0)):
                             metric["max_power_kw"] = round(p, 3)
-                        if abs(
-                            active_avg
-                            - float(metric.get("energy_per_hour_active_avg_kwh", 0.0))
-                        ) > 1e-6:
-                            metric["energy_per_hour_active_avg_kwh"] = round(
-                                active_avg, 4
-                            )
+                        if self._blend_active_avg(
+                            consumer_entity_id, metric, active_avg
+                        ):
                             changed = True
             if changed:
                 _LOGGER.debug("Consumer sensor learn updated for %s", consumer_entity_id)

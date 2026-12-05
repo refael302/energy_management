@@ -6,14 +6,14 @@ Instant surplus (v1):
   charge_kw = max(0, -battery_power_kw)  # negative battery power = charging (HA convention)
   a = max(0, solar_production_kw - house_consumption_kw - charge_kw)
        → PV not absorbed by house or battery charge (export / unused production proxy)
-  When inverter_size_kw > 0 also add:
-  b = max(0, inverter_size_kw - solar_production_kw)
-       → unused DC→AC / stack headroom so extra AC load can absorb production (user story: 15 kW cap, 10 kW producing → +5 kW room)
-  instant_kw = a + b when inverter set, else a only.
+  b = max(0, inverter_size_kw - solar_production_kw) is a capacity ceiling, not surplus.
+  It is added only when PV > ~0.5 kW and the battery charges at >= 90% of max charge
+  (production likely clipped). instant_kw = a + b in that case, else a only.
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING
@@ -37,6 +37,11 @@ if TYPE_CHECKING:
     from .energy_model import EnergyModel
 
 _BATTERY_LOAD_MARGIN = 0.05
+_TRIM_MIN_HORIZON_HOURS = 4
+_TRIM_MAX_HORIZON_HOURS = 24
+_TRIM_PV_RAMP_HOURS = 2
+_CHARGE_AT_MAX_FRACTION = 0.9
+_MIN_SOLAR_FOR_INVERTER_HEADROOM_KW = 0.5
 
 
 @dataclass
@@ -54,19 +59,28 @@ def compute_instant_surplus_kw(
     house_consumption_kw: float,
     battery_power_kw: float,
     inverter_size_kw: float,
+    max_battery_charge_kw: float = 0.0,
 ) -> float:
     """
     Estimate kW that can be diverted to additional household consumers without relying
     on new PV physics — export-like surplus plus optional inverter headroom.
 
     battery_power_kw: positive = discharge, negative = charge (see Energy Manager sensors).
+
+    (inverter - solar) is a capacity ceiling, not surplus. It is only counted when PV is
+    producing and the battery is charging at ~its max rate (production likely clipped);
+    never at night / low sun / while the battery still has charge headroom.
     """
     charge_kw = max(0.0, -battery_power_kw)
     balance = solar_production_kw - house_consumption_kw - charge_kw
     a = max(0.0, balance)
     if inverter_size_kw and inverter_size_kw > 0:
-        b = max(0.0, inverter_size_kw - solar_production_kw)
-        return a + b
+        charging_at_max = (
+            max_battery_charge_kw > 0
+            and charge_kw >= _CHARGE_AT_MAX_FRACTION * max_battery_charge_kw
+        )
+        if solar_production_kw > _MIN_SOLAR_FOR_INVERTER_HEADROOM_KW and charging_at_max:
+            return a + max(0.0, inverter_size_kw - solar_production_kw)
     return a
 
 
@@ -205,6 +219,7 @@ def compute_raw_budget_kw(
         model.house_consumption_kw,
         model.battery_power_kw,
         inverter_size_kw,
+        max_battery_charge_kw=float(getattr(model, "max_battery_charge_kw", 0.0)),
     )
     strategic = strategic_waste_cap_kw(model)
     night_sp = night_spread_cap_kw(model)
@@ -443,6 +458,20 @@ def trim_learned_consumers_for_very_low_horizon(
         and len(pv_kw_slots) == len(time_iso_slots)
         and capacity_kwh > 0
     )
+    if forecast_ok:
+        # Realistic window: until first PV (+ ramp slots), not the whole 48 h forecast.
+        n_win = int(
+            min(
+                _TRIM_MAX_HORIZON_HOURS,
+                max(
+                    _TRIM_MIN_HORIZON_HOURS,
+                    math.ceil(max(0.0, float(hours_until_first_pv or 0.0)))
+                    + _TRIM_PV_RAMP_HOURS,
+                ),
+            )
+        )
+        pv_kw_slots = pv_kw_slots[:n_win]
+        time_iso_slots = time_iso_slots[:n_win]
 
     while ordered_sel:
         total_kw = _battery_extra_kw(ordered_sel)

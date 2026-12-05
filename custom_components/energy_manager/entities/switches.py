@@ -159,7 +159,12 @@ class ManualStrategyOverrideSwitch(_BaseOverrideSwitch):
 
 
 class ConsumerCycleSwitch(CoordinatorEntity[EnergyManagerCoordinator], SwitchEntity):
-    """Per-consumer switch: on = may auto turn-on; off = no auto turn-on (turn-offs still auto)."""
+    """Per-consumer AUTO CONTROL switch.
+
+    Off: the integration does not turn this consumer on, nor turn it off in wasting/normal
+    (it is dropped from managed state). Safety shedding still applies regardless: the
+    discharge-ceiling shed and saving/emergency_saving bulk turn-offs may turn it off.
+    """
 
     _attr_entity_category = EntityCategory.CONFIG
     _attr_icon = "mdi:sync"

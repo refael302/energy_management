@@ -111,16 +111,27 @@ def compute_battery_edge_horizons(
         dt = _parse_time_iso(t_iso)
         if dt is None:
             continue
+        # Prorate the slot containing "now" (only the remaining part of the hour is ahead);
+        # skip slots that ended already.
+        dur = 1.0
+        try:
+            into_slot_h = (now_local - dt).total_seconds() / 3600.0
+        except TypeError:  # naive vs aware mismatch: keep full-hour behavior
+            into_slot_h = 0.0
+        if into_slot_h >= 1.0 - 1e-9:
+            continue
+        if into_slot_h > 1e-9:
+            dur = 1.0 - into_slot_h
         house = _house_kw_for_datetime(dt, baseline24) + extra_h
         spare = pv - house
         if spare >= 0.0:
             ch_kw = min(spare, max_c)
             dis_kw = 0.0
-            delta_kwh = ch_kw * 1.0
+            delta_kwh = ch_kw * dur
         else:
             dis_kw = min(-spare, max_d)
             ch_kw = 0.0
-            delta_kwh = -dis_kw * 1.0
+            delta_kwh = -dis_kw * dur
 
         soc_start = soc_running
         soc_end = soc_start + delta_kwh
@@ -131,7 +142,7 @@ def compute_battery_edge_horizons(
                 if delta_kwh > 1e-12:
                     frac = (full_kwh - soc_start) / delta_kwh
                     frac = max(0.0, min(1.0, frac))
-                    hours_to_full = hours_elapsed + frac
+                    hours_to_full = hours_elapsed + frac * dur
                 else:
                     hours_to_full = hours_elapsed
 
@@ -140,11 +151,11 @@ def compute_battery_edge_horizons(
                 if delta_kwh < -1e-12:
                     frac = (soc_start - vl_kwh) / (-delta_kwh)
                     frac = max(0.0, min(1.0, frac))
-                    hours_to_vl = hours_elapsed + frac
+                    hours_to_vl = hours_elapsed + frac * dur
                 else:
                     hours_to_vl = hours_elapsed
 
-        hours_elapsed += 1.0
+        hours_elapsed += dur
         soc_running = soc_end
 
         steps.append(
