@@ -62,6 +62,15 @@ def _ensure_energy_manager_pkg() -> None:
         "energy_manager.engine.policy.arbiter",
         eng_root / "policy" / "arbiter.py",
     )
+    load_file(
+        "energy_manager.engine.policy.mode_dwell",
+        eng_root / "policy" / "mode_dwell.py",
+    )
+    load_file("energy_manager.engine.forecast_series", eng_root / "forecast_series.py")
+    load_file("energy_manager.engine.battery_peak_math", eng_root / "battery_peak_math.py")
+    load_file(
+        "energy_manager.engine.learn_fingerprints", eng_root / "learn_fingerprints.py"
+    )
     _ensure_telegram_bridge_mocks()
     load_file("energy_manager.telegram_messages", em_root / "telegram_messages.py")
     load_file("energy_manager.telegram_bridge", em_root / "telegram_bridge.py")

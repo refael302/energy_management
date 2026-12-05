@@ -24,6 +24,7 @@ from ..const import (
 )
 from ..integration_log import async_log_event
 from .consumer_learn_cache import create_consumer_learn_store
+from .learn_fingerprints import stale_consumer_ids
 from .house_delta_sample_math import best_triple_from_four, relative_spread_kw as _relative_spread_kw
 
 _LOGGER = logging.getLogger(__name__)
@@ -85,6 +86,29 @@ class ConsumerLearnRuntime:
     learn_source: dict[str, str] = field(default_factory=dict)
     house_delta_samples: dict[str, list[float]] = field(default_factory=dict)
     unmeasurable: set[str] = field(default_factory=set)
+    # switch → power sensor ('' = house delta) the persisted data was learned with.
+    # None = unknown (legacy store) → only removed consumers are pruned.
+    consumer_map: dict[str, str] | None = None
+
+    def known_entity_ids(self) -> set[str]:
+        return (
+            set(self.metrics)
+            | set(self.learn_source)
+            | set(self.house_delta_samples)
+            | set(self.unmeasurable)
+        )
+
+    def drop_entities(self, entity_ids: set[str]) -> None:
+        """Forget all learned state for these consumer switches only."""
+        for eid in entity_ids:
+            self.metrics.pop(eid, None)
+            self.learn_source.pop(eid, None)
+            self.house_delta_samples.pop(eid, None)
+            self.unmeasurable.discard(eid)
+            self.expected_kwh_sum.pop(eid, None)
+            self.expected_seconds.pop(eid, None)
+            self.active_kwh_sum.pop(eid, None)
+            self.active_seconds.pop(eid, None)
 
     def apply_fingerprint(self, fp: str, store_data: dict[str, Any] | None) -> None:
         """Load metrics from store when fingerprint matches; else clear."""
@@ -98,8 +122,17 @@ class ConsumerLearnRuntime:
         self.learn_source.clear()
         self.house_delta_samples.clear()
         self.unmeasurable.clear()
+        self.consumer_map = None
         if not store_data or store_data.get("fingerprint") != fp:
             return
+        cmap = store_data.get("consumer_map")
+        if isinstance(cmap, dict):
+            self.consumer_map = {
+                str(k): str(v or "") for k, v in cmap.items() if isinstance(k, str)
+            }
+        unm = store_data.get("unmeasurable")
+        if isinstance(unm, list):
+            self.unmeasurable = {x for x in unm if isinstance(x, str)}
         raw_metrics = store_data.get("metrics")
         if isinstance(raw_metrics, dict):
             for eid, m in raw_metrics.items():
@@ -156,33 +189,69 @@ class ConsumerLearner:
             "house_delta_samples": {
                 k: list(v) for k, v in self._runtime.house_delta_samples.items()
             },
-            # Legacy key kept empty: unmeasurable no longer blocks scheduling after load.
-            "unmeasurable": [],
+            # Persisted so the UI/status survives restart; an explicit integration turn-on
+            # (async_schedule_house_delta_sample) still clears it and retries learning.
+            "unmeasurable": sorted(self._runtime.unmeasurable),
+            "consumer_map": dict(self._runtime.consumer_map or {}),
         }
 
     @property
     def store(self) -> Store:
         return self._store
 
-    async def async_ensure_loaded(self, fingerprint: str) -> None:
+    async def async_ensure_loaded(
+        self,
+        fingerprint: str,
+        consumer_map: dict[str, str] | None = None,
+        *,
+        legacy_fingerprint: str | None = None,
+    ) -> None:
+        """
+        Load / re-key learned data.
+
+        fingerprint covers the house sensor only; consumer_map (switch → power sensor) is used
+        to drop data for removed consumers or consumers whose power sensor changed, keeping
+        everyone else. legacy_fingerprint lets a pre-1.18.6 store (consumer-list fingerprint)
+        migrate without a wipe when it still matches the current config.
+        """
         async with self._lock:
-            if not self._loaded:
+            save = False
+            if not self._loaded or fingerprint != self._runtime.fingerprint:
                 raw = await self._store.async_load()
+                first_load = not self._loaded
                 self._loaded = True
-                data = raw if isinstance(raw, dict) else {}
-                if data.get("fingerprint") == fingerprint:
-                    self._runtime.apply_fingerprint(fingerprint, data)
-                else:
-                    self._runtime.apply_fingerprint(fingerprint, None)
-                return
-            if fingerprint != self._runtime.fingerprint:
-                raw = await self._store.async_load()
                 disk = raw if isinstance(raw, dict) else {}
-                if disk.get("fingerprint") == fingerprint:
+                disk_fp = disk.get("fingerprint")
+                if disk_fp == fingerprint:
                     self._runtime.apply_fingerprint(fingerprint, disk)
+                elif legacy_fingerprint and disk_fp == legacy_fingerprint:
+                    self._runtime.apply_fingerprint(
+                        fingerprint, {**disk, "fingerprint": fingerprint}
+                    )
+                    save = True
+                    _LOGGER.info("Consumer learn store migrated to per-consumer fingerprint")
                 else:
                     self._runtime.apply_fingerprint(fingerprint, None)
-                    await self._store.async_save(self._persist_dict())
+                    save = bool(disk) or not first_load
+                if not first_load:
+                    self._house_delta_wait.clear()
+            if consumer_map is not None:
+                stale = stale_consumer_ids(
+                    self._runtime.consumer_map,
+                    consumer_map,
+                    self._runtime.known_entity_ids(),
+                )
+                if stale:
+                    self._runtime.drop_entities(stale)
+                    for eid in stale:
+                        self._house_delta_wait.pop(eid, None)
+                    _LOGGER.info("Consumer learn: dropped data for %s", sorted(stale))
+                    save = True
+                if self._runtime.consumer_map != consumer_map:
+                    self._runtime.consumer_map = dict(consumer_map)
+                    save = True
+            if save:
+                await self._store.async_save(self._persist_dict())
 
     def get_learned_kw(self) -> dict[str, float]:
         return expose_learned_kw(self._runtime.metrics)

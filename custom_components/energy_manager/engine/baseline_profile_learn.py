@@ -18,7 +18,10 @@ from homeassistant.util import dt as dt_util
 
 from ..const import BASELINE_PROFILE_BOOTSTRAP_KW, BASELINE_PROFILE_WINDOW_DAYS
 from .baseline_profile_cache import create_baseline_profile_store
-from .consumer_learn_cache import consumer_learn_fingerprint
+from .learn_fingerprints import (
+    baseline_profile_fingerprint,
+    legacy_consumer_learn_fingerprint,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -201,24 +204,26 @@ class BaselineProfileLearner:
         return self._store
 
     async def async_ensure_loaded(self, config: dict[str, Any]) -> None:
-        fp = consumer_learn_fingerprint(config)
+        """Fingerprint = house consumption sensor only (consumer list changes keep the profile)."""
+        fp = baseline_profile_fingerprint(config)
+        legacy_fp = legacy_consumer_learn_fingerprint(config)
         async with self._lock:
-            if not self._loaded:
-                raw = await self._store.async_load()
-                self._loaded = True
-                disk = raw if isinstance(raw, dict) else {}
-                self._runtime.apply_store(fp, disk)
-                if disk.get("fingerprint") != fp:
-                    await self._store.async_save(self._runtime.to_save_dict())
+            if self._loaded and fp == self._runtime.fingerprint:
                 return
-            if fp != self._runtime.fingerprint:
-                raw = await self._store.async_load()
-                disk = raw if isinstance(raw, dict) else {}
-                if disk.get("fingerprint") == fp:
-                    self._runtime.apply_store(fp, disk)
-                else:
-                    self._runtime.apply_store(fp, None)
-                    await self._store.async_save(self._runtime.to_save_dict())
+            raw = await self._store.async_load()
+            self._loaded = True
+            disk = raw if isinstance(raw, dict) else {}
+            disk_fp = disk.get("fingerprint")
+            if disk_fp == fp:
+                self._runtime.apply_store(fp, disk)
+                return
+            if disk_fp is not None and disk_fp == legacy_fp:
+                # Pre-1.18.6 store keyed on consumers+house that still matches → keep data.
+                self._runtime.apply_store(fp, {**disk, "fingerprint": fp})
+                _LOGGER.info("Baseline profile store migrated to house-sensor fingerprint")
+            else:
+                self._runtime.apply_store(fp, None)
+            await self._store.async_save(self._runtime.to_save_dict())
 
     def record_sample_if_allowed(
         self,

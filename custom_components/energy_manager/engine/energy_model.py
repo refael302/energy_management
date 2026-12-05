@@ -11,6 +11,7 @@ from typing import Any
 
 from ..const import (
     BASELINE_PROFILE_BOOTSTRAP_KW,
+    BATTERY_MAX_STATE_FRACTION_OF_PEAK,
     BATTERY_POWER_STATE_CHARGE,
     BATTERY_POWER_STATE_DISCHARGE,
     BATTERY_POWER_STATE_MAX_CHARGE,
@@ -38,6 +39,9 @@ class EnergyModel:
     battery_power_kw: float = 0.0
     solar_production_kw: float = 0.0
     house_consumption_kw: float = 0.0
+    # Residual house load (kW) for strategy "need next hour": learned baseline for the current
+    # hour, or house minus learned kW of on consumers. None → advisor uses house_consumption_kw.
+    strategy_house_kw: float | None = None
 
     # Config (from entry)
     battery_capacity_kwh: float = 20.0
@@ -123,7 +127,8 @@ class EnergyModel:
         discharge_kw = max(0.0, p)
         charge_kw = max(0.0, -p)
 
-        if charge_kw >= m_ch:
+        # Learned/manual max is a peak; real max-charge plateaus sit slightly below it.
+        if charge_kw >= m_ch * BATTERY_MAX_STATE_FRACTION_OF_PEAK:
             self.charge_state = "max"
         elif charge_kw > 0.01:
             self.charge_state = "on"

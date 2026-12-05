@@ -177,15 +177,19 @@ class EnergyManagerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     def async_get_options_flow(
         config_entry: ConfigEntry,
     ) -> config_entries.OptionsFlow:
-        """Get the options flow for this handler."""
-        return EnergyManagerOptionsFlow(config_entry)
+        """Get the options flow for this handler (HA attaches self.config_entry)."""
+        return EnergyManagerOptionsFlow()
 
 
-class EnergyManagerOptionsFlow(config_entries.OptionsFlowWithConfigEntry):
-    """Handle Energy Manager options (sensors / consumers / Telegram)."""
+class EnergyManagerOptionsFlow(config_entries.OptionsFlow):
+    """Handle Energy Manager options (sensors / consumers / Telegram).
 
-    def __init__(self, config_entry: ConfigEntry) -> None:
-        super().__init__(config_entry)
+    Modern HA pattern (2024.11+): no config_entry in __init__; HA sets ``self.config_entry``
+    when the flow is attached (OptionsFlowWithConfigEntry is deprecated).
+    """
+
+    def __init__(self) -> None:
+        self._pending_options: dict[str, Any] | None = None
         self._options_partial: dict[str, Any] = {}
         self._consumer_switches: list[str] = []
         self._consumer_defs: list[dict[str, Any]] = []
@@ -350,7 +354,7 @@ class EnergyManagerOptionsFlow(config_entries.OptionsFlowWithConfigEntry):
             _apply_advanced_optional_entities(user_input)
             base = {**merged, **self._options_partial}
             lat, lon = _latitude_longitude_preserve_or_home(self.hass, base)
-            self._options = {
+            self._pending_options = {
                 **base,
                 **user_input,
                 CONF_LATITUDE: lat,
@@ -367,7 +371,7 @@ class EnergyManagerOptionsFlow(config_entries.OptionsFlowWithConfigEntry):
         self, user_input: dict[str, Any] | None = None
     ) -> config_entries.ConfigFlowResult:
         """Step 3: PV strings."""
-        if user_input is not None and hasattr(self, "_options"):
+        if user_input is not None and self._pending_options is not None:
             strings = [
                 {
                     CONF_SYSTEM_SIZE_KW: user_input["string_0_system_size_kw"],
@@ -380,7 +384,7 @@ class EnergyManagerOptionsFlow(config_entries.OptionsFlowWithConfigEntry):
                     CONF_AZIMUTH: user_input["string_1_azimuth"],
                 },
             ]
-            data = {**self._options, CONF_STRINGS: strings}
+            data = {**self._pending_options, CONF_STRINGS: strings}
             return self.async_create_entry(data=data)
         merged = self._merged_config()
         strings = merged.get(

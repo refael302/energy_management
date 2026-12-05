@@ -14,6 +14,7 @@ from typing import Any
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfPower
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -29,12 +30,18 @@ from .engine.baseline_profile_learn import (
 )
 from .engine.consumer_learn import LEARN_SOURCE_HOUSE_DELTA, ConsumerLearner
 from .engine.battery_power_limit_learn import BatteryPowerPeakLearner
-from .engine.consumer_learn_cache import consumer_learn_fingerprint
+from .engine.consumer_learn_cache import (
+    consumer_learn_fingerprint,
+    consumer_power_sensor_map,
+    legacy_consumer_learn_fingerprint,
+)
 from .engine.forecast_cache import (
     create_forecast_store,
     forecast_config_fingerprint,
     stored_series_covers_now,
 )
+from .engine.forecast_series import SolarForecast
+from .engine.policy.mode_dwell import dwell_applies
 from .const import (
     BATTERY_SOC_VERY_LOW_PERCENT,
     CONSUMER_ACTION_DELAY_UNLEARNED_MINUTES,
@@ -56,7 +63,9 @@ from .const import (
     CONF_CONSUMER_SWITCH_ENTITY_ID,
     CONF_FORECAST_PR,
     CONF_HOUSE_CONSUMPTION_SENSOR,
+    CONF_INVERT_BATTERY_POWER,
     CONF_INVERTER_SIZE_KW,
+    DEFAULT_INVERT_BATTERY_POWER,
     CONF_LATITUDE,
     CONF_LIGHTS_TO_TURN_OFF,
     CONF_MANUAL_MODE,
@@ -126,8 +135,8 @@ def _float_state(hass: HomeAssistant, entity_id: str) -> float | None:
         return None
 
 
-def _numeric_sensor_power_kw(hass: HomeAssistant, entity_id: str) -> float | None:
-    """Parse a sensor state as power in kW using unit_of_measurement when present."""
+def _signed_sensor_power_kw(hass: HomeAssistant, entity_id: str) -> float | None:
+    """Parse a sensor state as signed power in kW using unit_of_measurement (W default)."""
     if not entity_id or not str(entity_id).strip():
         return None
     state = hass.states.get(entity_id)
@@ -137,14 +146,23 @@ def _numeric_sensor_power_kw(hass: HomeAssistant, entity_id: str) -> float | Non
         val = float(state.state)
     except (TypeError, ValueError):
         return None
-    uom = str(state.attributes.get("unit_of_measurement") or "").strip().lower()
+    attrs = getattr(state, "attributes", None) or {}
+    raw_uom = str(attrs.get("unit_of_measurement") or "").strip()
+    if raw_uom == "mW":  # milliwatt (case matters vs MW)
+        return val / 1_000_000.0
+    uom = raw_uom.lower()
     if uom in ("kw", "kilowatt", "kilowatts") or uom == str(UnitOfPower.KILO_WATT).lower():
-        return max(0.0, val)
+        return val
     if uom in ("mw", "megawatt", "megawatts"):
-        return max(0.0, val * 1000.0)
-    if uom in ("w", "watt", "watts", str(UnitOfPower.WATT).lower()) or not uom:
-        return max(0.0, val / 1000.0)
-    return max(0.0, val / 1000.0)
+        return val * 1000.0
+    # "W" or no unit (legacy assumption: watts)
+    return val / 1000.0
+
+
+def _numeric_sensor_power_kw(hass: HomeAssistant, entity_id: str) -> float | None:
+    """Parse a sensor state as non-negative power in kW using unit_of_measurement."""
+    v = _signed_sensor_power_kw(hass, entity_id)
+    return None if v is None else max(0.0, v)
 
 
 def _effective_battery_max_kw(manual_kw: float, learned_kw: float) -> float:
@@ -298,6 +316,9 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             CONSUMER_ACTION_DELAY_UNLEARNED_MINUTES,
             schedule_consumer_learn=self._schedule_consumer_learn,
             integration_entry_id=entry.entry_id,
+            state_store=Store(
+                hass, 1, f"{DOMAIN}.{entry.entry_id}.load_manager_state"
+            ),
         )
         self._entity_ids = {
             "battery_soc": data.get(CONF_BATTERY_SOC_SENSOR),
@@ -309,6 +330,9 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._last_decision: Any = None
         self._last_forecast: Any = None
         self._last_forecast_time: datetime | None = None
+        # Last good hourly PV series (times ISO + kW after PR); SolarForecast is rebuilt from
+        # it every tick with the current time (never reuse a frozen SolarForecast).
+        self._forecast_series: dict[str, Any] | None = None
         self._last_strategy: str | None = None
         self._last_strategy_reason: str = ""
         self._last_strategy_time: datetime | None = None
@@ -330,7 +354,7 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._sensors_stale_alerted: bool = False
 
     def _apply_normal_wasting_dwell(self, decision: DecisionResult) -> DecisionResult:
-        """Hold normal/wasting stable for SYSTEM_MODE_NORMAL_WASTING_DWELL_SEC (0 = off)."""
+        """Hold wasting ↔ normal/saving stable for SYSTEM_MODE_NORMAL_WASTING_DWELL_SEC (0 = off)."""
         if SYSTEM_MODE_NORMAL_WASTING_DWELL_SEC <= 0:
             return decision
         now = dt_util.utcnow()
@@ -342,11 +366,7 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return decision
         if want == committed:
             return decision
-        if want == SYSTEM_MODE_EMERGENCY_SAVING or committed == SYSTEM_MODE_EMERGENCY_SAVING:
-            self._dwell_committed_mode = want
-            self._dwell_mode_changed_at = now
-            return decision
-        if not ({want, committed} <= {SYSTEM_MODE_NORMAL, SYSTEM_MODE_WASTING}):
+        if not dwell_applies(committed, want):
             self._dwell_committed_mode = want
             self._dwell_mode_changed_at = now
             return decision
@@ -445,22 +465,27 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 f"{dt_util.now().strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
             )
             await self._daily_energy.async_ensure_loaded()
-            # 1. Sensor values (power in W -> kW where needed). Missing ≠ 0.
+            # 1. Sensor values. Power sensors are unit-aware (W / kW / MW → kW); SOC is a
+            #    dimensionless %. Missing ≠ 0.
             soc = _float_state(self.hass, self._entity_ids["battery_soc"] or "")
-            battery_power_w = _float_state(
+            battery_power_kw = _signed_sensor_power_kw(
                 self.hass, self._entity_ids["battery_power"] or ""
             )
-            solar_w = _float_state(self.hass, self._entity_ids["solar"] or "")
-            house_w = _float_state(self.hass, self._entity_ids["house"] or "")
+            solar_kw = _numeric_sensor_power_kw(
+                self.hass, self._entity_ids["solar"] or ""
+            )
+            house_kw = _numeric_sensor_power_kw(
+                self.hass, self._entity_ids["house"] or ""
+            )
 
             missing_core: list[str] = []
             if soc is None:
                 missing_core.append("battery_soc")
-            if battery_power_w is None:
+            if battery_power_kw is None:
                 missing_core.append("battery_power")
-            if solar_w is None:
+            if solar_kw is None:
                 missing_core.append("solar")
-            if house_w is None:
+            if house_kw is None:
                 missing_core.append("house")
 
             if missing_core:
@@ -501,12 +526,19 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._sensors_stale_ticks = 0
             self._sensors_stale_alerted = False
 
-            self.model.battery_soc = float(soc)
-            self.model.battery_power_kw = float(battery_power_w) / 1000.0
-            self.model.solar_production_kw = float(solar_w) / 1000.0
-            self.model.house_consumption_kw = float(house_w) / 1000.0
             current_config = {**self.entry.data, **(self.entry.options or {})}
+            invert_battery = bool(
+                current_config.get(CONF_INVERT_BATTERY_POWER, DEFAULT_INVERT_BATTERY_POWER)
+            )
+            self.model.battery_soc = float(soc)
+            # Internal convention: + discharge / − charge.
+            self.model.battery_power_kw = (
+                -float(battery_power_kw) if invert_battery else float(battery_power_kw)
+            )
+            self.model.solar_production_kw = float(solar_kw)
+            self.model.house_consumption_kw = float(house_kw)
             consumers_cfg = _normalize_consumers(current_config.get(CONF_CONSUMERS))
+            await self.load_manager.async_ensure_state_loaded()
 
             await self.battery_peak_learner.async_ensure_loaded(current_config)
             self.battery_peak_learner.record_sample(self.model.battery_power_kw)
@@ -529,7 +561,11 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
 
             fp_learn = consumer_learn_fingerprint(current_config)
-            await self.consumer_learner.async_ensure_loaded(fp_learn)
+            await self.consumer_learner.async_ensure_loaded(
+                fp_learn,
+                consumer_power_sensor_map(current_config),
+                legacy_fingerprint=legacy_consumer_learn_fingerprint(current_config),
+            )
             await self.baseline_profile_learner.async_ensure_loaded(current_config)
 
             sample_local = dt_util.now()
@@ -589,6 +625,13 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
             learned_kw = self.consumer_learner.get_learned_kw()
             baseline_sampled = False
+            res_kw = residual_house_kw(
+                self.hass,
+                self.model.house_consumption_kw,
+                consumer_entity_ids,
+                learned_kw,
+                actual_on_map=actual_on_map,
+            )
             if not unlearned_consumer_on(
                 self.hass,
                 consumer_entity_ids,
@@ -596,18 +639,19 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 has_power_sensor=consumer_has_sensor,
                 actual_on_map=actual_on_map,
             ):
-                res_kw = residual_house_kw(
-                    self.hass,
-                    self.model.house_consumption_kw,
-                    consumer_entity_ids,
-                    learned_kw,
-                    actual_on_map=actual_on_map,
-                )
                 baseline_sampled = self.baseline_profile_learner.record_sample_if_allowed(
                     res_kw, sample_local
                 )
             self.model.baseline_hourly_kw = self.baseline_profile_learner.get_effective_profile_kw()
             await self.baseline_profile_learner.async_persist_if_dirty()
+            # Strategy "need next hour" must exclude loads we switched on ourselves, else
+            # wasting raises house kW → FULL → normal → consumers off → LOW → wasting (loop).
+            baseline_now_kw = self.baseline_profile_learner.get_current_hour_forecast_kw(
+                sample_local
+            )
+            self.model.strategy_house_kw = (
+                float(baseline_now_kw) if baseline_now_kw and baseline_now_kw > 0 else res_kw
+            )
 
             # 2. Forecast: refresh from Open-Meteo on interval; persist hourly series to disk;
             #    on API failure use disk cache (then in-memory) so decisions still use last good hourly data.
@@ -620,89 +664,106 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if self._forecast_disk_cache is None:
                 self._forecast_disk_cache = await self._forecast_store.async_load()
 
+            now_ha = dt_util.now()
+
+            def _series_usable(s: dict[str, Any] | None) -> bool:
+                return bool(
+                    s
+                    and s.get("fingerprint") == fp
+                    and s.get("times_iso")
+                    and s.get("total_kw_after_pr")
+                    and len(s["times_iso"]) == len(s["total_kw_after_pr"])
+                    and stored_series_covers_now(list(s["times_iso"]), self.hass, now_ha)
+                )
+
             if (
-                self._last_forecast is None
-                or self._last_forecast_time is None
+                self._last_forecast_time is None
                 or (now_utc - self._last_forecast_time) >= cache_min
             ):
-                now_ha = dt_util.now()
-                forecast = await self.forecast_engine.fetch_and_compute(
+                fetched = await self.forecast_engine.fetch_and_compute(
                     self.hass,
                     now_ha,
                     inverter_size_kw=inverter_size_kw,
                     integration_entry_id=self.entry.entry_id,
                 )
-                if forecast.available:
-                    self._last_forecast = forecast
-                    self._last_forecast_time = now_utc
-                    payload = self.forecast_engine.get_cache_payload()
-                    if payload and payload.get("times_iso") and payload.get("total_kw_after_pr"):
-                        try:
-                            await self._forecast_store.async_save(
-                                {
-                                    "fingerprint": fp,
-                                    "times_iso": payload["times_iso"],
-                                    "total_kw_after_pr": payload["total_kw_after_pr"],
-                                }
-                            )
-                            self._forecast_disk_cache = await self._forecast_store.async_load()
-                        except Exception as e:
-                            _LOGGER.debug("Forecast disk save failed: %s", e)
+                self._last_forecast_time = now_utc
+                payload = (
+                    self.forecast_engine.get_cache_payload() if fetched.available else None
+                )
+                if payload and payload.get("times_iso") and payload.get("total_kw_after_pr"):
+                    self._forecast_series = {
+                        "fingerprint": fp,
+                        "times_iso": list(payload["times_iso"]),
+                        "total_kw_after_pr": [float(x) for x in payload["total_kw_after_pr"]],
+                        "from_cache": False,
+                    }
+                    try:
+                        await self._forecast_store.async_save(
+                            {
+                                "fingerprint": fp,
+                                "times_iso": payload["times_iso"],
+                                "total_kw_after_pr": payload["total_kw_after_pr"],
+                            }
+                        )
+                        self._forecast_disk_cache = await self._forecast_store.async_load()
+                    except Exception as e:
+                        _LOGGER.debug("Forecast disk save failed: %s", e)
+                elif _series_usable(self._forecast_series):
+                    # In-memory series is always at least as fresh as the disk copy.
+                    if self._forecast_series is not None:
+                        self._forecast_series["from_cache"] = True
+                    _LOGGER.warning(
+                        "Open-Meteo unavailable; using last in-memory forecast series"
+                    )
+                    await async_log_event(
+                        self.hass,
+                        self.entry.entry_id,
+                        "WARN",
+                        "FORECAST",
+                        "forecast_using_memory_cache",
+                        "Open-Meteo unavailable; using in-memory forecast",
+                        {"tick_id": tick_id, "reason_code": "memory_cache"},
+                    )
+                elif _series_usable(self._forecast_disk_cache):
+                    disk = self._forecast_disk_cache or {}
+                    self._forecast_series = {
+                        "fingerprint": fp,
+                        "times_iso": list(disk["times_iso"]),
+                        "total_kw_after_pr": [float(x) for x in disk["total_kw_after_pr"]],
+                        "from_cache": True,
+                    }
+                    _LOGGER.warning(
+                        "Open-Meteo unavailable; using persisted hourly forecast cache"
+                    )
+                    await async_log_event(
+                        self.hass,
+                        self.entry.entry_id,
+                        "WARN",
+                        "FORECAST",
+                        "forecast_using_disk_cache",
+                        "Open-Meteo unavailable; using persisted hourly cache",
+                        {"tick_id": tick_id, "reason_code": "disk_cache"},
+                    )
                 else:
-                    disk = self._forecast_disk_cache
-                    rebuilt = None
-                    if (
-                        disk
-                        and disk.get("fingerprint") == fp
-                        and disk.get("times_iso")
-                        and disk.get("total_kw_after_pr")
-                        and stored_series_covers_now(disk["times_iso"], self.hass, now_ha)
-                    ):
-                        rebuilt = self.forecast_engine.build_from_stored(
-                            self.hass,
-                            now_ha,
-                            list(disk["times_iso"]),
-                            [float(x) for x in disk["total_kw_after_pr"]],
-                            inverter_size_kw,
-                        )
-                    if rebuilt is not None and rebuilt.available:
-                        forecast = rebuilt
-                        self._last_forecast = forecast
-                        self._last_forecast_time = now_utc
-                        _LOGGER.warning(
-                            "Open-Meteo unavailable; using persisted hourly forecast cache"
-                        )
-                        await async_log_event(
-                            self.hass,
-                            self.entry.entry_id,
-                            "WARN",
-                            "FORECAST",
-                            "forecast_using_disk_cache",
-                            "Open-Meteo unavailable; using persisted hourly cache",
-                            {"tick_id": tick_id, "reason_code": "disk_cache"},
-                        )
-                    elif self._last_forecast is not None and getattr(
-                        self._last_forecast, "available", False
-                    ):
-                        forecast = self._last_forecast
-                        self._last_forecast_time = now_utc
-                        _LOGGER.warning(
-                            "Open-Meteo unavailable; using last in-memory forecast"
-                        )
-                        await async_log_event(
-                            self.hass,
-                            self.entry.entry_id,
-                            "WARN",
-                            "FORECAST",
-                            "forecast_using_memory_cache",
-                            "Open-Meteo unavailable; using in-memory forecast",
-                            {"tick_id": tick_id, "reason_code": "memory_cache"},
-                        )
-                    else:
-                        self._last_forecast = forecast
-                        self._last_forecast_time = now_utc
-            else:
-                forecast = self._last_forecast
+                    self._forecast_series = None
+
+            # Rebuild every tick from the hourly series with the current time so next-hour,
+            # today-remaining and tomorrow follow the clock (and the local date) between fetches.
+            forecast: Any = None
+            if _series_usable(self._forecast_series):
+                series = self._forecast_series or {}
+                forecast = self.forecast_engine.build_from_stored(
+                    self.hass,
+                    now_ha,
+                    list(series["times_iso"]),
+                    list(series["total_kw_after_pr"]),
+                    inverter_size_kw,
+                )
+                if forecast is not None:
+                    forecast.from_cache = bool(series.get("from_cache"))
+            if forecast is None or not getattr(forecast, "available", False):
+                forecast = SolarForecast(available=False)
+            self._last_forecast = forecast
             forecast_available = getattr(forecast, "available", True)
             forecast_availability_changed = (
                 self._prev_forecast_available is not None
@@ -892,6 +953,7 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     battery_discharge_kw=discharge_kw,
                     max_battery_discharge_kw=max_dis_kw,
                     currently_on=frozenset(currently_on),
+                    effective_budget_kw=float(effective_budget_kw),
                 )
 
             m_dis_ceiling = max(
@@ -1020,6 +1082,7 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 consumer_learned_kw=self.consumer_learner.get_learned_kw(),
                 cycle_disabled=cycle_disabled,
             )
+            await self.load_manager.async_persist_state_if_changed()
             house_ent_id = self._entity_ids.get("house")
             house_sensor_configured = isinstance(house_ent_id, str) and bool(
                 house_ent_id.strip()

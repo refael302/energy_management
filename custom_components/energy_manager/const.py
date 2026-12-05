@@ -85,6 +85,18 @@ BATTERY_POWER_STATE_OPTIONS: tuple[str, ...] = (
 DEFAULT_BATTERY_NOMINAL_VOLTAGE = 51.0
 # Minimum effective max charge/discharge power (kW) to avoid degenerate thresholds
 MIN_EFFECTIVE_MAX_BATTERY_POWER_KW = 0.5
+# charge_state "max" when charge kW >= this fraction of the effective (peak) max charge kW.
+BATTERY_MAX_STATE_FRACTION_OF_PEAK = 0.95
+# Battery peak learning: once established (ticks > this), a single-tick sample above
+# peak × OUTLIER_RATIO is treated as a sensor spike and ignored, unless it persists for
+# BATTERY_PEAK_OUTLIER_CONFIRM_TICKS consecutive ticks (then it is a real new peak).
+BATTERY_PEAK_ESTABLISHED_TICKS = 120
+BATTERY_PEAK_OUTLIER_RATIO = 1.5
+BATTERY_PEAK_OUTLIER_CONFIRM_TICKS = 3
+# Soft decay: every BATTERY_PEAK_DECAY_INTERVAL_TICKS (≈1 day at 30 s) multiply peaks by
+# BATTERY_PEAK_DECAY_FACTOR (floored at the bootstrap value) so one bad spike fades out.
+BATTERY_PEAK_DECAY_INTERVAL_TICKS = 2880
+BATTERY_PEAK_DECAY_FACTOR = 0.995
 # Daily margin (kWh) tiers for strategic waste cap — max consumer budget kW per band
 CONSUMER_BUDGET_MARGIN_NEG_CAP_KW = 0.0
 CONSUMER_BUDGET_MARGIN_HIGH_CAP_KW = 3.0  # daily_margin <= MARGIN_HIGH_THRESHOLD
@@ -162,8 +174,9 @@ SYSTEM_MODE_NORMAL = "normal"
 SYSTEM_MODE_WASTING = "wasting"
 SYSTEM_MODE_EMERGENCY_SAVING = "emergency_saving"
 
-# Minimum seconds before switching between normal and wasting (0 = disabled).
-# Reduces mode flap that causes rapid consumer off→on at the wasting boundary.
+# Minimum seconds before switching between wasting and normal/saving (0 = disabled).
+# Reduces mode flap that causes rapid consumer off→on at the wasting boundary (incl. the
+# max-charge → wasting → saving loop). emergency_saving always switches immediately.
 SYSTEM_MODE_NORMAL_WASTING_DWELL_SEC = 300
 
 # Daily margin thresholds for strategy recommendation (kWh)
@@ -215,6 +228,10 @@ CONF_RECOMMENDED_TO_TURN_OFF = "recommended_to_turn_off"
 CONF_INVERTER_SIZE_KW = "inverter_size_kw"
 CONF_FORECAST_PR = "forecast_pr"
 CONF_BATTERY_HORIZON_VERBOSE_ATTRIBUTES = "battery_horizon_verbose_attributes"
+# When True, negate battery power after parsing (for inverters reporting discharge < 0).
+# Internal convention: positive = discharge, negative = charge.
+CONF_INVERT_BATTERY_POWER = "invert_battery_power"
+DEFAULT_INVERT_BATTERY_POWER = False
 
 # Defaults (from YAML initial values)
 DEFAULT_LATITUDE = 32.08

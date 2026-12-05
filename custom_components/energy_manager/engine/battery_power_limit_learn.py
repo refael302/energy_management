@@ -1,6 +1,7 @@
 """
 Track peak battery discharge and charge power (kW) from the battery power sensor.
-Positive battery_power_kw = discharge; negative = charge. Peaks are monotonic (max seen).
+Positive battery_power_kw = discharge; negative = charge. Peaks follow the max seen, but
+once established, one-tick spikes are rejected and peaks slowly decay (battery_peak_math).
 """
 
 from __future__ import annotations
@@ -11,10 +12,12 @@ from typing import Any
 from homeassistant.core import HomeAssistant
 
 from ..const import (
+    BATTERY_PEAK_DECAY_INTERVAL_TICKS,
     DEFAULT_BATTERY_NOMINAL_VOLTAGE,
     DEFAULT_MAX_BATTERY_CURRENT_AMPS,
     MIN_EFFECTIVE_MAX_BATTERY_POWER_KW,
 )
+from .battery_peak_math import decay_peak, update_peak
 from .battery_power_peak_cache import (
     battery_power_peak_fingerprint,
     create_battery_peak_store,
@@ -42,6 +45,8 @@ class BatteryPowerPeakLearner:
     sample_ticks: int = 0
     _loaded: bool = False
     _dirty: bool = False
+    _outlier_streak_discharge: int = 0
+    _outlier_streak_charge: int = 0
 
     def __post_init__(self) -> None:
         self._store = create_battery_peak_store(self.hass, self.entry_id)
@@ -80,17 +85,39 @@ class BatteryPowerPeakLearner:
         self._dirty = False
 
     def record_sample(self, battery_power_kw: float) -> None:
-        """Update peaks from instantaneous battery power (kW)."""
+        """Update peaks from instantaneous battery power (kW), rejecting one-tick spikes."""
         d = max(0.0, battery_power_kw)
         c = max(0.0, -battery_power_kw)
         updated = False
-        if d > self.peak_discharge_kw:
-            self.peak_discharge_kw = d
+        up_d = update_peak(
+            self.peak_discharge_kw,
+            d,
+            sample_ticks=self.sample_ticks,
+            outlier_streak=self._outlier_streak_discharge,
+        )
+        self._outlier_streak_discharge = up_d.outlier_streak
+        if up_d.changed:
+            self.peak_discharge_kw = up_d.peak_kw
             updated = True
-        if c > self.peak_charge_kw:
-            self.peak_charge_kw = c
+        up_c = update_peak(
+            self.peak_charge_kw,
+            c,
+            sample_ticks=self.sample_ticks,
+            outlier_streak=self._outlier_streak_charge,
+        )
+        self._outlier_streak_charge = up_c.outlier_streak
+        if up_c.changed:
+            self.peak_charge_kw = up_c.peak_kw
             updated = True
         self.sample_ticks += 1
+        if (
+            BATTERY_PEAK_DECAY_INTERVAL_TICKS > 0
+            and self.sample_ticks % BATTERY_PEAK_DECAY_INTERVAL_TICKS == 0
+        ):
+            floor = _bootstrap_peak_kw()
+            self.peak_discharge_kw = decay_peak(self.peak_discharge_kw, floor)
+            self.peak_charge_kw = decay_peak(self.peak_charge_kw, floor)
+            updated = True
         if updated:
             self._dirty = True
 

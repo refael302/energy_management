@@ -109,6 +109,16 @@ class WastingContext:
     battery_discharge_kw: float = 0.0
     max_battery_discharge_kw: float = 0.0
     currently_on: frozenset[str] = frozenset()
+    # Effective (hysteresis-locked) wasting budget kW; None = unknown (no budget gate).
+    effective_budget_kw: float | None = None
+
+
+# Persisted LoadManager state (HA Store payload layout version).
+LOAD_MANAGER_STATE_VERSION = 1
+# Battery discharge (kW) above which an on, unlearned, integration-managed consumer is
+# considered battery-served when the wasting budget is ~0 (shed after min-on).
+_UNLEARNED_SHED_DISCHARGE_KW = 0.1
+_BUDGET_ZERO_KW = 0.05
 
 
 @dataclass
@@ -116,6 +126,18 @@ class LoadManagerState:
     """Consumers turned on by this integration (LIFO for normal mode ramp-down)."""
 
     consumers_turned_on_by_wasting: list[str] = field(default_factory=list)
+
+
+def _parse_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 class LoadManager:
@@ -136,8 +158,13 @@ class LoadManager:
         schedule_consumer_learn: Callable[[str], None] | None = None,
         *,
         integration_entry_id: str | None = None,
+        state_store: Any | None = None,
     ) -> None:
         self.hass = hass
+        # Optional HA Store (async_load / async_save) so the managed list survives restarts.
+        self._state_store = state_store
+        self._state_loaded = False
+        self._last_saved_state: dict[str, Any] | None = None
         self._integration_entry_id = integration_entry_id or ""
         self.consumer_entity_ids = consumer_entity_ids or []
         self.lights_entity_ids = lights_entity_ids or []
@@ -177,6 +204,90 @@ class LoadManager:
             summary,
             context,
         )
+
+    # --- Persistence (survive reload/restart so normal-mode LIFO + min-on still work) ---
+
+    def state_snapshot(self) -> dict[str, Any]:
+        """Serializable managed-consumer state."""
+        return {
+            "v": LOAD_MANAGER_STATE_VERSION,
+            "consumers_turned_on_by_wasting": list(
+                self.state.consumers_turned_on_by_wasting
+            ),
+            "turn_on_at_utc": {
+                eid: t.isoformat() for eid, t in self._integration_turn_on_at_utc.items()
+            },
+            "turn_on_blocked_until_utc": {
+                eid: t.isoformat() for eid, t in self._turn_on_blocked_until_utc.items()
+            },
+        }
+
+    def restore_state(
+        self, data: dict[str, Any] | None, valid_entity_ids: list[str] | None = None
+    ) -> None:
+        """Restore from a state_snapshot() dict; drops unknown / no-longer-configured IDs."""
+        if not isinstance(data, dict):
+            return
+        valid = set(valid_entity_ids) if valid_entity_ids is not None else None
+
+        def ok(eid: Any) -> bool:
+            return isinstance(eid, str) and (valid is None or eid in valid)
+
+        managed = data.get("consumers_turned_on_by_wasting")
+        if isinstance(managed, list):
+            self.state.consumers_turned_on_by_wasting = []
+            for eid in managed:
+                if ok(eid) and eid not in self.state.consumers_turned_on_by_wasting:
+                    self.state.consumers_turned_on_by_wasting.append(eid)
+        on_at = data.get("turn_on_at_utc")
+        if isinstance(on_at, dict):
+            self._integration_turn_on_at_utc = {}
+            for eid, raw in on_at.items():
+                t = _parse_utc(raw)
+                if ok(eid) and t is not None:
+                    self._integration_turn_on_at_utc[eid] = t
+        blocked = data.get("turn_on_blocked_until_utc")
+        if isinstance(blocked, dict):
+            now = datetime.now(timezone.utc)
+            self._turn_on_blocked_until_utc = {}
+            for eid, raw in blocked.items():
+                t = _parse_utc(raw)
+                if ok(eid) and t is not None and t > now:
+                    self._turn_on_blocked_until_utc[eid] = t
+
+    async def async_ensure_state_loaded(self) -> None:
+        """Load persisted state once (no-op without a store)."""
+        if self._state_loaded:
+            return
+        self._state_loaded = True
+        if self._state_store is None:
+            return
+        try:
+            raw = await self._state_store.async_load()
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("LoadManager state load failed: %s", err)
+            return
+        self.restore_state(raw if isinstance(raw, dict) else None, self.consumer_entity_ids)
+        self._last_saved_state = self._persistable_view()
+
+    def _persistable_view(self) -> dict[str, Any]:
+        snap = self.state_snapshot()
+        # Expiring blocks alone should not force a write every tick; compare membership.
+        snap["turn_on_blocked_until_utc"] = sorted(self._turn_on_blocked_until_utc)
+        return snap
+
+    async def async_persist_state_if_changed(self) -> None:
+        """Save when the managed list / turn-on times / block set changed."""
+        if self._state_store is None:
+            return
+        view = self._persistable_view()
+        if view == self._last_saved_state:
+            return
+        try:
+            await self._state_store.async_save(self.state_snapshot())
+            self._last_saved_state = view
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("LoadManager state save failed: %s", err)
 
     def _consumer_entity_ids(self, entity_ids: list[str]) -> list[str]:
         """Return only switch/input_boolean entities (consumers we can turn on/off)."""
@@ -569,12 +680,18 @@ class LoadManager:
                 return "wasting_target"
             return None
         # Unlearned: project assumed load on top of learned targets not yet on.
+        pending = sum(
+            float(learned_kw[e])
+            for e in ctx.learned_target
+            if e not in ctx.currently_on and e in learned_kw
+        )
+        # Must also fit the wasting budget (not only the discharge ceiling): with budget ≈ 0
+        # (e.g. negative daily margin / no surplus) never probe an unknown load.
+        if ctx.effective_budget_kw is not None:
+            remaining = float(ctx.effective_budget_kw) - pending
+            if remaining + 1e-6 < CONSUMER_UNLEARNED_ASSUMED_KW:
+                return None
         if ctx.max_battery_discharge_kw > 0:
-            pending = sum(
-                float(learned_kw[e])
-                for e in ctx.learned_target
-                if e not in ctx.currently_on and e in learned_kw
-            )
             if not fits_discharge_ceiling_after_extra(
                 solar_production_kw=ctx.solar_production_kw,
                 house_consumption_kw=ctx.house_consumption_kw,
@@ -588,6 +705,29 @@ class LoadManager:
             if m >= 0.99 and ctx.discharge_headroom_kw < CONSUMER_UNLEARNED_ASSUMED_KW:
                 return None
         return "wasting_learn_path"
+
+    @staticmethod
+    def _unlearned_over_budget(ctx: WastingContext) -> bool:
+        """
+        True when on-and-unlearned consumers should be shed: the battery is already past the
+        operational discharge ceiling, or it is discharging while the wasting budget is ~0
+        (their load is in the house reading, so no extra assumed kW is added here).
+        """
+        if ctx.max_battery_discharge_kw > 0 and not fits_discharge_ceiling_after_extra(
+            solar_production_kw=ctx.solar_production_kw,
+            house_consumption_kw=ctx.house_consumption_kw,
+            battery_discharge_kw=ctx.battery_discharge_kw,
+            max_battery_discharge_kw=ctx.max_battery_discharge_kw,
+            extra_load_kw=0.0,
+            safety_kw=0.0,
+        ):
+            return True
+        if ctx.effective_budget_kw is None:
+            return False
+        return (
+            float(ctx.effective_budget_kw) <= _BUDGET_ZERO_KW
+            and float(ctx.battery_discharge_kw) > _UNLEARNED_SHED_DISCHARGE_KW
+        )
 
     async def _apply_wasting_budget(
         self,
@@ -615,14 +755,23 @@ class LoadManager:
             """True only for a definite HA on state; unavailable/unknown are not 'on'."""
             return self._consumer_on_or_off(eid) == "on"
 
+        unlearned_over_budget = self._unlearned_over_budget(ctx)
         rev = list(reversed(ordered))
         for eid in rev:
             if eid in disabled:
                 continue
-            if eid not in learned_kw:
-                continue
-            if eid in target:
-                continue
+            if eid in learned_kw:
+                if eid in target:
+                    continue
+                reason = "wasting_not_in_target"
+            else:
+                # Unlearned: only shed loads this integration started, and only when the
+                # battery is serving them with no budget left (or over the ceiling).
+                if not unlearned_over_budget:
+                    continue
+                if eid not in self.state.consumers_turned_on_by_wasting:
+                    continue
+                reason = "wasting_unlearned_over_budget"
             if not is_on(eid):
                 continue
             if not self._can_turn_off_after_delay(eid, learned_kw):
@@ -634,16 +783,14 @@ class LoadManager:
             self._last_turn_off_time = datetime.now(timezone.utc)
             self._last_turn_off_delay_sec = self._delay_seconds_for_entity(eid, learned_kw)
             self.note_turn_off_cooldown(eid)
-            _LOGGER.debug("Wasting budget: turned off %s (not in target)", eid)
+            _LOGGER.debug("Wasting budget: turned off %s (%s)", eid, reason)
             if decision_context is not None:
                 await self._log_action(
                     "INFO",
                     "consumer_turned_off",
-                    _action_summary_entity_off(
-                        decision_context, eid, "wasting_not_in_target"
-                    ),
+                    _action_summary_entity_off(decision_context, eid, reason),
                     decision_context.merge_action_context(
-                        reason_code="wasting_not_in_target", entity_id=eid
+                        reason_code=reason, entity_id=eid
                     ),
                 )
             return

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import quote
@@ -21,18 +21,35 @@ from ..const import (
     DEFAULT_AZIMUTH,
     DEFAULT_SYSTEM_SIZE_KW,
     DEFAULT_TILT,
-    NIGHT_BRIDGE_FORECAST_PV_THRESHOLD_KW,
     OPEN_METEO_BASE_URL,
     OPEN_METEO_FORECAST_DAYS,
     OPEN_METEO_HOURLY,
 )
 from ..integration_log import async_log_event
+from .forecast_series import (
+    SolarForecast,
+    build_forecast_from_power_series,
+    parse_series_times,
+)
 from .pv_azimuth import ui_azimuth_to_pvlib
 
 _LOGGER = logging.getLogger(__name__)
 
 # Re-export for callers/tests that historically imported from this module.
-__all__ = ["ForecastEngine", "SolarForecast", "StringConfig", "ui_azimuth_to_pvlib"]
+__all__ = [
+    "ForecastEngine",
+    "SolarForecast",
+    "StringConfig",
+    "build_forecast_from_power_series",
+    "ui_azimuth_to_pvlib",
+]
+
+# Open-Meteo hourly radiation (shortwave / direct / diffuse / DNI) is the MEAN over the
+# PRECEDING hour: the value labelled 10:00 is the average for 09:00–10:00. Solar geometry
+# is therefore evaluated at the centre of that window (label − 30 min). Using the label
+# instant puts the sun 30 min "late", biasing POA for tilted/east-west strings and near
+# sunrise/sunset. (Changing this alters cached kW shape → forecast_cache fingerprint bumped.)
+OPEN_METEO_SOLPOS_OFFSET = timedelta(minutes=30)
 
 
 @dataclass
@@ -42,119 +59,6 @@ class StringConfig:
     system_size_kw: float
     tilt: float
     azimuth: float
-
-
-@dataclass
-class SolarForecast:
-    """Forecast result: next hour, today remaining, tomorrow, current power."""
-
-    forecast_next_hour_kwh: float = 0.0
-    forecast_today_remaining_kwh: float = 0.0
-    forecast_tomorrow_kwh: float = 0.0
-    forecast_current_power_kw: float = 0.0
-    forecast_today_remaining_hourly_kw: list[float] = field(default_factory=list)
-    # First 24 API hours (today block): kW and ISO time per slot (for charts)
-    forecast_today_full_hourly_kw: list[float] = field(default_factory=list)
-    forecast_today_hourly_times_iso: list[str] = field(default_factory=list)
-    forecast_today_remaining_hourly_times_iso: list[str] = field(default_factory=list)
-    # Index 0..23 in first-day block where "now" falls; -1 if "now" is outside that block
-    forecast_current_hour_index: int = -1
-    forecast_tomorrow_hourly_kw: list[float] = field(default_factory=list)
-    forecast_tomorrow_hourly_times_iso: list[str] = field(default_factory=list)
-    hourly_poa_per_string: list[list[float]] = field(default_factory=list)
-    hourly_power_per_string: list[list[float]] = field(default_factory=list)
-    available: bool = True  # False when fetch failed or data empty
-    # Whole hours from current slot until first hour with PV above threshold (0 = this hour)
-    hours_until_first_pv: float = 0.0
-    # True when built from persisted hourly cache (Open-Meteo unreachable)
-    from_cache: bool = False
-
-
-def build_forecast_from_power_series(
-    now: datetime,
-    times: list[datetime],
-    total_kw_after_pr: list[float],
-    inverter_size_kw: float = 0.0,
-) -> SolarForecast | None:
-    """
-    Build SolarForecast from per-string-aggregated kW after PR (before inverter cap).
-    Applies inverter cap here so cached values stay valid if inverter limit changes.
-    """
-    if not times or not total_kw_after_pr or len(times) != len(total_kw_after_pr):
-        return None
-    if inverter_size_kw > 0:
-        total_power_per_hour = [
-            min(p, inverter_size_kw) for p in total_kw_after_pr
-        ]
-    else:
-        total_power_per_hour = list(total_kw_after_pr)
-    n = len(times)
-    now_ts = now.timestamp()
-    t0_ts = times[0].timestamp()
-    hour_index = int((now_ts - t0_ts) / 3600)
-    hour_index = max(0, min(hour_index, n - 1))
-
-    th_pv = NIGHT_BRIDGE_FORECAST_PV_THRESHOLD_KW
-    first_pv_idx: int | None = None
-    for i in range(hour_index, n):
-        if total_power_per_hour[i] > th_pv:
-            first_pv_idx = i
-            break
-    if first_pv_idx is None:
-        hours_until_first_pv = float(max(0, n - hour_index))
-    else:
-        hours_until_first_pv = float(first_pv_idx - hour_index)
-
-    current_power_kw = total_power_per_hour[hour_index]
-    next_hour_kwh = (
-        total_power_per_hour[hour_index + 1]
-        if hour_index + 1 < n
-        else 0.0
-    )
-    today_end_idx = min(24, n)
-    today_remaining_kwh = sum(
-        total_power_per_hour[i] for i in range(hour_index, today_end_idx)
-    )
-    tomorrow_end = min(48, n)
-    tomorrow_hourly_kw = [
-        round(total_power_per_hour[i], 2)
-        for i in range(24, tomorrow_end)
-    ]
-    tomorrow_kwh = sum(total_power_per_hour[i] for i in range(24, tomorrow_end))
-    today_remaining_hourly_kw = [
-        round(total_power_per_hour[i], 2)
-        for i in range(hour_index, min(24, n))
-    ]
-    today_full_kw = [
-        round(total_power_per_hour[i], 2) for i in range(today_end_idx)
-    ]
-    today_times_iso = [times[i].isoformat() for i in range(today_end_idx)]
-    remaining_times_iso = [
-        times[i].isoformat() for i in range(hour_index, today_end_idx)
-    ]
-    current_in_first_day = hour_index if hour_index < 24 else -1
-    tomorrow_times_iso = [
-        times[i].isoformat() for i in range(24, tomorrow_end)
-    ]
-
-    return SolarForecast(
-        forecast_next_hour_kwh=round(next_hour_kwh, 2),
-        forecast_today_remaining_kwh=round(today_remaining_kwh, 2),
-        forecast_tomorrow_kwh=round(tomorrow_kwh, 2),
-        forecast_current_power_kw=round(current_power_kw, 2),
-        forecast_today_remaining_hourly_kw=today_remaining_hourly_kw,
-        forecast_today_full_hourly_kw=today_full_kw,
-        forecast_today_hourly_times_iso=today_times_iso,
-        forecast_today_remaining_hourly_times_iso=remaining_times_iso,
-        forecast_current_hour_index=current_in_first_day,
-        forecast_tomorrow_hourly_kw=tomorrow_hourly_kw,
-        forecast_tomorrow_hourly_times_iso=tomorrow_times_iso,
-        hourly_poa_per_string=[],
-        hourly_power_per_string=[],
-        available=True,
-        hours_until_first_pv=round(hours_until_first_pv, 2),
-        from_cache=True,
-    )
 
 
 def _compute_poa_and_power_sync(
@@ -178,12 +82,12 @@ def _compute_poa_and_power_sync(
         if g is None or n is None or d is None:
             g, n, d = 0.0, 0.0, 0.0
         try:
-            solpos = solarposition.get_solarposition(
-                pd.Timestamp(t), lat, lon
-            )
+            # Sun position at the centre of the preceding-hour averaging window.
+            t_mid = pd.Timestamp(t - OPEN_METEO_SOLPOS_OFFSET)
+            solpos = solarposition.get_solarposition(t_mid, lat, lon)
             solar_zenith = float(solpos["zenith"].iloc[0])
             solar_azimuth = float(solpos["azimuth"].iloc[0])
-            dni_extra = float(irradiance.get_extra_radiation(pd.Timestamp(t)))
+            dni_extra = float(irradiance.get_extra_radiation(t_mid))
         except Exception as e:
             if not _logged_solpos_fail:
                 _LOGGER.warning(
@@ -289,17 +193,13 @@ class ForecastEngine:
             local_zone = ZoneInfo(tz_name)
         except Exception:
             local_zone = ZoneInfo("UTC")
-
-        def _parse_iso(ts: str) -> datetime:
-            s = ts.replace("Z", "+00:00") if ts.endswith("Z") else ts
-            dt = datetime.fromisoformat(s)
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=local_zone)
-            return dt
-
-        times = [_parse_iso(t) for t in times_iso]
+        try:
+            times = parse_series_times(list(times_iso), local_zone)
+            kw = [float(x) for x in total_kw_after_pr]
+        except (TypeError, ValueError):
+            return None
         return build_forecast_from_power_series(
-            now, times, total_kw_after_pr, inverter_size_kw
+            now, times, kw, inverter_size_kw, local_zone
         )
 
     async def fetch_and_compute(
@@ -470,7 +370,7 @@ class ForecastEngine:
         hour_index = max(0, min(hour_index, len(times) - 1))
 
         result = build_forecast_from_power_series(
-            now, times, total_kw_after_pr, inverter_size_kw
+            now, times, total_kw_after_pr, inverter_size_kw, local_zone
         )
         if result is None:
             return SolarForecast(available=False)

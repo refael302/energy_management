@@ -17,7 +17,10 @@ _LOGGER = logging.getLogger(__name__)
 
 FORECAST_DISK_CACHE_VERSION = 2
 # Bumped with azimuth UI→pvlib conversion so stale wrong-azimuth series are discarded.
-_FORECAST_AZIMUTH_CONVENTION = "ui_south_zero_v1"
+# v2: solar position evaluated at slot label − 30 min (Open-Meteo preceding-hour mean),
+# which changes the shape of cached kW series → invalidate older disk caches.
+# (Fingerprint bump rather than Store version bump: Store has no migrate func.)
+_FORECAST_AZIMUTH_CONVENTION = "ui_south_zero_v1+solpos_mid_hour_v2"
 
 
 def forecast_config_fingerprint(config: dict[str, Any]) -> str:

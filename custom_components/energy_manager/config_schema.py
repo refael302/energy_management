@@ -25,6 +25,8 @@ from .const import (
     CONF_FORECAST_PR,
     CONF_HOUSE_CONSUMPTION_SENSOR,
     CONF_INVERTER_SIZE_KW,
+    CONF_INVERT_BATTERY_POWER,
+    DEFAULT_INVERT_BATTERY_POWER,
     CONF_BATTERY_HORIZON_VERBOSE_ATTRIBUTES,
     CONF_LIGHTS_TO_TURN_OFF,
     CONF_RECOMMENDED_TO_TURN_OFF,
@@ -280,6 +282,12 @@ def main_params_schema_advanced(base: dict[str, Any]) -> vol.Schema:
                 CONF_MAX_BATTERY_CHARGE_POWER_KW,
                 default=float(base.get(CONF_MAX_BATTERY_CHARGE_POWER_KW) or 0),
             ): vol.Coerce(float),
+            vol.Optional(
+                CONF_INVERT_BATTERY_POWER,
+                default=bool(
+                    base.get(CONF_INVERT_BATTERY_POWER, DEFAULT_INVERT_BATTERY_POWER)
+                ),
+            ): bool,
             vol.Optional(
                 CONF_LIGHTS_TO_TURN_OFF,
                 default=list_or_empty(base.get(CONF_LIGHTS_TO_TURN_OFF)),

@@ -1,4 +1,4 @@
-"""Persist learned hourly baseline profile; invalidate when house sensor or consumer list changes."""
+"""Persist learned hourly baseline profile; invalidate only when the house sensor changes."""
 
 from __future__ import annotations
 
