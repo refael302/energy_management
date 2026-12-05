@@ -18,6 +18,23 @@ Home Assistant custom integration for **solar home energy management**: battery 
 - **Optional Telegram** — Config flow menu **Telegram**: forward ops-log style events to chats, optional command polling (bot token and chat IDs in options).
 - **Diagnostics & logging** — Optional **text operation log** under your HA config directory (`energy_manager_logs/`); an in-memory **integration alerts** ring drives a **last alert** sensor. Services can clear alerts or reset learned consumer power (see below).
 
+## Dashboard
+
+Energy Manager ships a built-in Lovelace **dashboard strategy**: one ready-made screen (Overview, Forecast, Consumers, Controls) with no manual card setup. The JavaScript is served by the integration and loaded automatically; nothing to install separately.
+
+1. **Settings -> Dashboards -> Add dashboard** -> *New dashboard from scratch*, give it a name.
+2. Open it, **three dots -> Edit dashboard -> three dots -> Raw configuration editor**, and replace the content with:
+
+```yaml
+strategy:
+  type: custom:energy-manager
+  # entry_id: <optional, only if you have several Energy Manager entries>
+```
+
+3. Save. Hebrew and English UI follow your Home Assistant language. If the dashboard does not appear after the first install, restart Home Assistant and hard-refresh the browser.
+
+The dashboard only displays Energy Manager entities (no calculations in the browser), so it always matches the sensors. Entities are matched by their stable unique IDs, so renaming entities is safe.
+
 ## Services
 
 Registered for use in **Developer tools → Services** (schemas in [`custom_components/energy_manager/services.yaml`](custom_components/energy_manager/services.yaml)):
@@ -74,6 +91,8 @@ custom_components/energy_manager/
   integration_log.py        # Optional file log + alert feed
   telegram_bridge.py        # Optional Telegram notifications / commands
   services.yaml             # Service descriptions for HA UI
+  dashboard.py              # Dashboard strategy registration + entity map (websocket)
+  frontend/                 # energy-manager-dashboard.js (Lovelace strategy)
   entities/                 # Sensor, switch, select implementations
   engine/                   # Forecast, model, load manager, policy/
   translations/             # en.json, he.json

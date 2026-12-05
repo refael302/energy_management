@@ -21,6 +21,7 @@ from .const import (
     SERVICE_RESET_CONSUMER_LEARN,
 )
 from .coordinator import EnergyManagerCoordinator, _normalize_consumers
+from .dashboard import async_register_dashboard
 from .engine.consumer_learn_cache import consumer_learn_fingerprint
 from .telegram_bridge import telegram_poll_loop
 
@@ -302,6 +303,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     entry.async_on_unload(_stop_telegram)
     entry.async_on_unload(entry.add_update_listener(async_update_options))
     await _async_register_services(hass)
+    await async_register_dashboard(hass)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     # Link all entities for this config entry to this device
     ent_reg = er.async_get(hass)
