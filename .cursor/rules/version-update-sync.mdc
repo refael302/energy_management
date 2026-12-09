@@ -1,16 +1,19 @@
 ---
-description: קומיט ודחיפה אוטומטיים אחרי כל עדכון גרסה
+description: קומיט, דחיפה ו-GitHub Release אחרי כל עדכון גרסה
 alwaysApply: true
 ---
 
-# סנכרון גרסה ל-GitHub
+# סנכרון גרסה ל-GitHub + Release ל-HACS
 
-בכל עדכון גרסה של האינטגרציה — בצע קומיט ודחיפה ל-GitHub **מיד בסיום העדכון**, ללא צורך לבקש אישור נפרד.
+בכל עדכון גרסה של האינטגרציה — בצע קומיט, דחיפה, ו־**GitHub Release מפורסם** מיד בסיום, ללא צורך לבקש אישור נפרד.
+
+בלי Release מפורסם HACS מציג commit hashes במקום מספר גרסה. Tag בלבד **לא** מספיק — חייב להיות Published Release.
 
 ## קובץ הגרסה
 
-- מקור הגרסה הראשי: `custom_components/energy_manager/manifest.json` (שדה `version`)
-- אם מעדכנים גרסה במקום נוסף (למשל תיעוד שמציין גרסה) — כלול אותו באותו קומיט
+- מקור הגרסה הראשי: `custom_components/energy_manager/manifest.json` (שדה `version`, בלי קידומת `v`)
+- אם מעדכנים גרסה במקום נוסף (למשל תיעוד) — כלול אותו באותו קומיט
+- תג ה-Release: `vX.Y.Z` (עם `v`) שמתאים בדיוק ל־`manifest.json`
 
 ## מתי לבצע
 
@@ -24,7 +27,18 @@ alwaysApply: true
 2. הרץ `git status` ו-`git diff` — וודא שרק קבצים רלוונטיים השתנו
 3. צור קומיט עם הודעה שמציינת את הגרסה החדשה
 4. דחף ל-remote: `git push` (או `git push -u origin HEAD` אם אין upstream)
-5. אשר שהקומיט והדחיפה הצליחו (`git status`)
+5. צור GitHub Release מפורסם (לא draft, לא pre-release):
+
+```powershell
+gh release create "vX.Y.Z" --title "Energy Manager vX.Y.Z" --notes "Release vX.Y.Z" --target main --latest
+```
+
+   - אחרי `git push` ל-`main` — השתמש ב-`--target main` (לא short SHA; ב-Windows זה עלול להיכשל)
+   - הוסף `--latest` כדי שזו תהיה הגרסה האחרונה ב-GitHub/HACS
+   - אפשר להרחיב את `--notes` בסיכום קצר (או `--notes-file` ב-PowerShell)
+   - אם התג כבר קיים: אל תדרוס בכוח; עדכן/תקן לפי הצורך או דווח
+
+6. אשר: `git status` up to date, ו-`gh release view vX.Y.Z` מצליח
 
 ## סגנון הודעת קומיט
 
@@ -36,4 +50,5 @@ alwaysApply: true
 
 - **אל תדחוף** עם `--force` ל-main/master
 - **אל תעקוף** hooks (`--no-verify`) אלא אם המשתמש ביקש במפורש
-- אם הדחיפה נכשלת — דווח למשתמש ועזור לפתור
+- **אל תמחק** Releases/tags קיימים בלי בקשה מפורשת
+- אם הדחיפה או יצירת ה-Release נכשלת — דווח למשתמש ועזור לפתור

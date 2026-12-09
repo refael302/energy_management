@@ -56,6 +56,8 @@ Registered for use in **Developer tools → Services** (schemas in [`custom_comp
 3. Install **Energy Manager** and restart Home Assistant.
 4. Add the integration via **Settings** → **Devices & services** → **Add integration** → **Energy Manager**.
 
+Updates are published as **GitHub Releases** (tag `vX.Y.Z`, matching `manifest.json`). HACS shows those version numbers; without releases it falls back to commit hashes.
+
 ## Configuration
 
 Configuration is done through the UI (config flow): battery and power sensors, optional current sensor, PV string geometry, baseline consumption, safety forecast factor, emergency reserve, EOD battery target, consumers, delays, manual overrides, **Telegram** (optional), etc.

@@ -13,7 +13,7 @@ alwaysApply: true
 
 - **תמיד** אחרי שינוי בקוד, תצורה, תרגומים, בדיקות, או כללי Cursor
 - אחרי תיקון באג, פיצ'ר, רפקטור, או עדכון תיעוד
-- **אחרי כל עדכון גרסה** ב-`manifest.json` (ראה גם `version-update-sync.mdc`)
+- **אחרי כל עדכון גרסה** ב-`manifest.json` — קומיט + פוש + **GitHub Release** (ראה `version-update-sync.mdc`; בלי Release HACS מציג hashes)
 - גם לשינוי קטן — קומיטים תכופים וממוקדים
 
 ## תהליך חובה (בסוף המשימה)
