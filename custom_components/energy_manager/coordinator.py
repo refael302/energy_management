@@ -829,11 +829,23 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.model.hours_until_first_pv = getattr(
                     forecast, "hours_until_first_pv", 0.0
                 )
+                hour_idx = int(getattr(forecast, "forecast_current_hour_index", -1))
+                full_hourly = list(
+                    getattr(forecast, "forecast_today_full_hourly_kw", []) or []
+                )
+                if 0 <= hour_idx < len(full_hourly):
+                    self.model.forecast_current_hour_kw = float(full_hourly[hour_idx])
+                else:
+                    # Fallback: engine's instantaneous expected power for "now".
+                    self.model.forecast_current_hour_kw = float(
+                        getattr(forecast, "forecast_current_power_kw", 0.0) or 0.0
+                    )
             else:
                 self.model.forecast_next_hour_kwh = 0.0
                 self.model.forecast_today_remaining_kwh = 0.0
                 self.model.forecast_tomorrow_kwh = 0.0
                 self.model.hours_until_first_pv = 0.0
+                self.model.forecast_current_hour_kw = 0.0
             self.model.hours_until_eod = _hours_until_sunset(self.hass)
             hours_until_sunrise = _hours_until_sunrise(self.hass)
             self.model.hours_until_sunrise = hours_until_sunrise
@@ -941,6 +953,11 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     for eid in consumer_list
                     if (st := self.hass.states.get(eid)) is not None and st.state == "on"
                 }
+                # Off consumers under turn-on cooldown (e.g. turn_on no effect) must not
+                # reserve learned_target budget while they cannot start.
+                exclude_from_target = set(
+                    self.load_manager.turn_on_blocked_off_ids()
+                )
                 solar_kw = float(self.model.solar_production_kw)
                 house_kw = float(self.model.house_consumption_kw)
                 max_dis_kw = float(self.model.max_battery_discharge_kw)
@@ -955,6 +972,7 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     battery_discharge_kw=discharge_kw,
                     max_battery_discharge_kw=max_dis_kw,
                     currently_on=currently_on,
+                    exclude_ids=exclude_from_target,
                 )
                 pv_guard: list[float] = []
                 time_guard: list[str] = []
@@ -1545,6 +1563,9 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "strategic_kw": budget_ceilings.strategic_kw,
                     "night_spread_kw": budget_ceilings.night_spread_kw,
                     "discharge_kw": budget_ceilings.discharge_kw,
+                    "solar_absorption_blocked": bool(
+                        budget_ceilings.solar_absorption_blocked
+                    ),
                 }
                 if budget_ceilings is not None
                 else None,

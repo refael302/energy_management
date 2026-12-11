@@ -310,6 +310,25 @@ class LoadManager:
         until = self._turn_on_blocked_until_utc.get(entity_id)
         return until is not None and until > now_utc
 
+    def turn_on_blocked_off_ids(
+        self, *, now_utc: datetime | None = None
+    ) -> frozenset[str]:
+        """
+        Consumers blocked from turn-on that are not currently on.
+
+        Coordinator excludes these from learned_target so they do not hold budget while
+        stuck (e.g. after turn_on had no effect).
+        """
+        now = now_utc or datetime.now(timezone.utc)
+        self._purge_expired_turn_on_blocks(now)
+        out: set[str] = set()
+        for eid in self._turn_on_blocked_until_utc:
+            if self._is_under_turn_on_cooldown(eid, now_utc=now) and (
+                self._consumer_on_or_off(eid) != "on"
+            ):
+                out.add(eid)
+        return frozenset(out)
+
     def note_turn_off_cooldown(
         self, entity_id: str, *, cooldown_sec: int | None = None
     ) -> None:
@@ -750,6 +769,7 @@ class LoadManager:
             return self._consumer_on_or_off(eid) == "on"
 
         unlearned_over_budget = self._unlearned_over_budget(ctx)
+        managed = set(self.state.consumers_turned_on_by_wasting)
         rev = list(reversed(ordered))
         for eid in rev:
             if eid in disabled:
@@ -757,13 +777,18 @@ class LoadManager:
             if eid in learned_kw:
                 if eid in target:
                     continue
+                # Only shed integration-started loads that fell out of target. A user
+                # manual turn-on is left alone (same policy as unlearned user loads);
+                # discharge_over_limit / saving still protect the battery.
+                if eid not in managed:
+                    continue
                 reason = "wasting_not_in_target"
             else:
                 # Unlearned: only shed loads this integration started, and only when the
                 # battery is serving them with no budget left (or over the ceiling).
                 if not unlearned_over_budget:
                     continue
-                if eid not in self.state.consumers_turned_on_by_wasting:
+                if eid not in managed:
                     continue
                 reason = "wasting_unlearned_over_budget"
             if not is_on(eid):
@@ -824,6 +849,8 @@ class LoadManager:
                 await self._turn_on_consumer(eid)
             except (HomeAssistantError, OSError, TimeoutError) as err:
                 _LOGGER.warning("Wasting: turn_on failed for %s: %s", eid, err)
+                # Free budget for other consumers while this one is stuck.
+                self.note_turn_off_cooldown(eid)
                 self._wasting_turn_on_cursor = (idx + 1) % n
                 if decision_context is not None:
                     await self._log_action(
@@ -839,6 +866,8 @@ class LoadManager:
                 _LOGGER.warning(
                     "Wasting: turn_on did not result in on state for %s", eid
                 )
+                # Do not keep reserving learned_target budget for a dead switch.
+                self.note_turn_off_cooldown(eid)
                 self._wasting_turn_on_cursor = (idx + 1) % n
                 if decision_context is not None:
                     await self._log_action(

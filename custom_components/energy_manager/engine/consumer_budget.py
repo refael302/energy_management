@@ -7,8 +7,18 @@ Instant surplus (v1):
   a = max(0, solar_production_kw - house_consumption_kw - charge_kw)
        → PV not absorbed by house or battery charge (export / unused production proxy)
   b = max(0, inverter_size_kw - solar_production_kw) is a capacity ceiling, not surplus.
-  It is added only when PV > ~0.5 kW and the battery charges at >= 90% of max charge
-  (production likely clipped). instant_kw = a + b in that case, else a only.
+    It is added only when PV > ~0.5 kW and the battery charges at >= 90% of max charge
+    (production likely clipped). instant_kw = a + b in that case, else a only.
+
+When solar cannot be absorbed by the battery (charge at max current, or full-battery clip
+confirmed by hourly forecast), compose_raw_budget_kw bypasses strategic/night-spread caps
+so unused PV is wasted into consumers (goal: keep the battery full).
+
+Full-battery clip (curtailable inverters; measured PV often ≈ house + inverter draw):
+  stage1: SOC≥95%, charge 0–100 W, and
+          (0.9 × PV) within ±10% of (house + 0.3 kW inverter self-consumption);
+  stage2: forecast kW for this hour ≥ measured PV → clipping confirmed;
+  budget headroom ≈ forecast_hour_kw − house_kw.
 """
 
 from __future__ import annotations
@@ -26,6 +36,11 @@ from ..const import (
     CONSUMER_DISCHARGE_HEADROOM_SAFETY_KW,
     CONSUMER_UNLEARNED_ASSUMED_KW,
     DISCHARGE_HEADROOM_FRACTION,
+    FULL_BATTERY_CLIP_CHARGE_MAX_KW,
+    FULL_BATTERY_CLIP_INVERTER_SELF_KW,
+    FULL_BATTERY_CLIP_MIN_SOC_PERCENT,
+    FULL_BATTERY_CLIP_PV_FACTOR,
+    FULL_BATTERY_CLIP_PV_HOUSE_TOLERANCE,
     MIN_EFFECTIVE_MAX_BATTERY_POWER_KW,
     MARGIN_HIGH_THRESHOLD,
     MARGIN_MEDIUM_MAX,
@@ -52,6 +67,158 @@ class ConsumerBudgetCeilings:
     strategic_kw: float
     night_spread_kw: float
     discharge_kw: float
+    # True when PV cannot be absorbed by the battery (full SOC or charge-current ceiling).
+    solar_absorption_blocked: bool = False
+
+
+def _charge_kw(battery_power_kw: float) -> float:
+    """Positive charge power (HA: negative battery_power_kw = charging)."""
+    return max(0.0, -float(battery_power_kw))
+
+
+def charging_at_max_rate(
+    battery_power_kw: float,
+    max_battery_charge_kw: float,
+) -> bool:
+    """True when battery charge power is at/near the configured/learned max."""
+    max_c = float(max_battery_charge_kw)
+    if max_c <= 0:
+        return False
+    return _charge_kw(battery_power_kw) >= _CHARGE_AT_MAX_FRACTION * max_c
+
+
+def pv_matches_local_sink(
+    solar_production_kw: float,
+    house_consumption_kw: float,
+    *,
+    pv_factor: float = FULL_BATTERY_CLIP_PV_FACTOR,
+    inverter_self_kw: float = FULL_BATTERY_CLIP_INVERTER_SELF_KW,
+    tolerance: float = FULL_BATTERY_CLIP_PV_HOUSE_TOLERANCE,
+) -> bool:
+    """
+    True when measured PV is explained by house load + inverter self-consumption.
+
+    clip_pv = pv_factor × solar
+    load_cmp = house + inverter_self_kw
+    Match when |clip_pv − load_cmp| / max(clip_pv, load_cmp) ≤ tolerance.
+
+    Example: house 0.3 kW, charge 0, solar 0.6 kW → clip 0.54 vs load 0.6 (within 10%).
+    """
+    solar = max(0.0, float(solar_production_kw))
+    house = max(0.0, float(house_consumption_kw))
+    clip_pv = max(0.0, float(pv_factor)) * solar
+    load_cmp = house + max(0.0, float(inverter_self_kw))
+    denom = max(clip_pv, load_cmp)
+    if denom < _MIN_SOLAR_FOR_INVERTER_HEADROOM_KW:
+        return False
+    return abs(clip_pv - load_cmp) / denom <= max(0.0, float(tolerance))
+
+
+# Back-compat alias for older tests / imports.
+def pv_matches_house_load(
+    solar_production_kw: float,
+    house_consumption_kw: float,
+    *,
+    tolerance: float = FULL_BATTERY_CLIP_PV_HOUSE_TOLERANCE,
+) -> bool:
+    return pv_matches_local_sink(
+        solar_production_kw,
+        house_consumption_kw,
+        tolerance=tolerance,
+    )
+
+
+def full_battery_clip_stage1(
+    *,
+    battery_soc_percent: float,
+    battery_power_kw: float,
+    solar_production_kw: float,
+    house_consumption_kw: float,
+    min_soc_percent: float = FULL_BATTERY_CLIP_MIN_SOC_PERCENT,
+    charge_max_kw: float = FULL_BATTERY_CLIP_CHARGE_MAX_KW,
+) -> bool:
+    """
+    Preconditions for full-battery PV clip (before forecast confirm):
+      SOC at/above full, charge into battery in [0, 100 W], not discharging,
+      and (0.9×PV) ≈ (house + inverter self-consumption).
+    """
+    if float(battery_soc_percent) + 1e-9 < float(min_soc_percent):
+        return False
+    # Reject meaningful discharge (charge window is 0–100 W only).
+    if float(battery_power_kw) > float(charge_max_kw):
+        return False
+    charge = _charge_kw(battery_power_kw)
+    if charge - float(charge_max_kw) > 1e-9:
+        return False
+    return pv_matches_local_sink(solar_production_kw, house_consumption_kw)
+
+
+def full_battery_clipping(
+    *,
+    battery_soc_percent: float,
+    battery_power_kw: float,
+    solar_production_kw: float,
+    house_consumption_kw: float,
+    forecast_current_hour_kw: float | None,
+) -> bool:
+    """
+    Full-battery clip: stage1 sensors, then forecast for this hour >= measured PV.
+
+    When the inverter curtails, measured PV often tracks the house load — surplus is
+    invisible on sensors; the hourly forecast confirms expected production was higher.
+    """
+    if not full_battery_clip_stage1(
+        battery_soc_percent=battery_soc_percent,
+        battery_power_kw=battery_power_kw,
+        solar_production_kw=solar_production_kw,
+        house_consumption_kw=house_consumption_kw,
+    ):
+        return False
+    if forecast_current_hour_kw is None:
+        return False
+    fc = float(forecast_current_hour_kw)
+    if fc <= 0:
+        return False
+    return fc + 1e-6 >= max(0.0, float(solar_production_kw))
+
+
+def solar_absorption_blocked(
+    *,
+    solar_production_kw: float,
+    house_consumption_kw: float,
+    battery_power_kw: float,
+    max_battery_charge_kw: float,
+    battery_soc_percent: float,
+    forecast_current_hour_kw: float | None = None,
+) -> bool:
+    """
+    True when solar cannot be absorbed by the battery right now.
+
+    Same underlying state, two easy sensor paths:
+      - charge current already at max (current-limit clip), or
+      - full-battery clip (SOC full + tiny charge + PV≈house, confirmed by hour forecast).
+    """
+    if (
+        float(solar_production_kw) > _MIN_SOLAR_FOR_INVERTER_HEADROOM_KW
+        and charging_at_max_rate(battery_power_kw, max_battery_charge_kw)
+    ):
+        return True
+    return full_battery_clipping(
+        battery_soc_percent=battery_soc_percent,
+        battery_power_kw=battery_power_kw,
+        solar_production_kw=solar_production_kw,
+        house_consumption_kw=house_consumption_kw,
+        forecast_current_hour_kw=forecast_current_hour_kw,
+    )
+
+
+def full_battery_clip_headroom_kw(
+    *,
+    house_consumption_kw: float,
+    forecast_current_hour_kw: float,
+) -> float:
+    """kW that can still be wasted on consumers while staying on forecast PV capability."""
+    return max(0.0, float(forecast_current_hour_kw) - max(0.0, float(house_consumption_kw)))
 
 
 def compute_instant_surplus_kw(
@@ -71,15 +238,14 @@ def compute_instant_surplus_kw(
     producing and the battery is charging at ~its max rate (production likely clipped);
     never at night / low sun / while the battery still has charge headroom.
     """
-    charge_kw = max(0.0, -battery_power_kw)
+    charge_kw = _charge_kw(battery_power_kw)
     balance = solar_production_kw - house_consumption_kw - charge_kw
     a = max(0.0, balance)
     if inverter_size_kw and inverter_size_kw > 0:
-        charging_at_max = (
-            max_battery_charge_kw > 0
-            and charge_kw >= _CHARGE_AT_MAX_FRACTION * max_battery_charge_kw
-        )
-        if solar_production_kw > _MIN_SOLAR_FOR_INVERTER_HEADROOM_KW and charging_at_max:
+        if (
+            solar_production_kw > _MIN_SOLAR_FOR_INVERTER_HEADROOM_KW
+            and charging_at_max_rate(battery_power_kw, max_battery_charge_kw)
+        ):
             return a + max(0.0, inverter_size_kw - solar_production_kw)
     return a
 
@@ -214,21 +380,51 @@ def compute_raw_budget_kw(
     inverter_size_kw: float,
 ) -> ConsumerBudgetCeilings:
     """Compose ceiling components; caller takes min(...) for raw budget."""
+    max_charge = float(getattr(model, "max_battery_charge_kw", 0.0))
+    solar = float(model.solar_production_kw)
+    house = float(model.house_consumption_kw)
+    batt_p = float(model.battery_power_kw)
+    soc = float(getattr(model, "battery_soc", 0.0))
+    fc_hour = float(getattr(model, "forecast_current_hour_kw", 0.0) or 0.0)
+    fc_arg: float | None = fc_hour if fc_hour > 0 else None
+
     instant = compute_instant_surplus_kw(
-        model.solar_production_kw,
-        model.house_consumption_kw,
-        model.battery_power_kw,
+        solar,
+        house,
+        batt_p,
         inverter_size_kw,
-        max_battery_charge_kw=float(getattr(model, "max_battery_charge_kw", 0.0)),
+        max_battery_charge_kw=max_charge,
     )
+    # Full-battery clip: measured PV≈house so sensor surplus is ~0; use forecast−house.
+    if full_battery_clipping(
+        battery_soc_percent=soc,
+        battery_power_kw=batt_p,
+        solar_production_kw=solar,
+        house_consumption_kw=house,
+        forecast_current_hour_kw=fc_arg,
+    ):
+        instant = max(instant, full_battery_clip_headroom_kw(
+            house_consumption_kw=house,
+            forecast_current_hour_kw=fc_hour,
+        ))
+
     strategic = strategic_waste_cap_kw(model)
     night_sp = night_spread_cap_kw(model)
     discharge = _battery_discharge_headroom_kw(model)
+    blocked = solar_absorption_blocked(
+        solar_production_kw=solar,
+        house_consumption_kw=house,
+        battery_power_kw=batt_p,
+        max_battery_charge_kw=max_charge,
+        battery_soc_percent=soc,
+        forecast_current_hour_kw=fc_arg,
+    )
     return ConsumerBudgetCeilings(
         instant_kw=round(instant, 3),
         strategic_kw=round(strategic, 3),
         night_spread_kw=round(night_sp, 3),
         discharge_kw=round(discharge, 3),
+        solar_absorption_blocked=blocked,
     )
 
 
@@ -240,6 +436,12 @@ def compose_raw_budget_kw(
 ) -> float:
     """
     Take min of instant, strategic, night spread, and (if relevant) discharge ceiling.
+
+    When PV cannot be absorbed by the battery (full SOC or charge-current limit),
+    forecast conservatism (strategic / night-spread) is bypassed: unused solar should be
+    wasted into consumers. Discharge ceiling still applies when the battery is already
+    discharging (physical safety).
+
     Discharge ceiling is ignored (non-binding) when extra load is expected to be served
     from PV (marginal_battery ~ 0) and battery is not discharging.
     """
@@ -248,6 +450,8 @@ def compose_raw_budget_kw(
         or battery_discharging_kw > 0.05
     )
     d = ceilings.discharge_kw if use_discharge else CONSUMER_BUDGET_MARGIN_LARGE_CAP_KW
+    if ceilings.solar_absorption_blocked:
+        return max(0.0, min(float(ceilings.instant_kw), d))
     return max(
         0.0,
         min(
@@ -293,9 +497,18 @@ def select_learned_consumers(
     battery_discharge_kw: float | None = None,
     max_battery_discharge_kw: float | None = None,
     currently_on: set[str] | frozenset[str] | None = None,
+    exclude_ids: set[str] | frozenset[str] | None = None,
 ) -> set[str]:
     """
-    Greedy by priority order: add consumer if sum learned_kw <= budget and discharge path allows.
+    Greedy selection under budget + discharge gates.
+
+    Two passes (each in config priority order):
+      1) Keep currently-on learned consumers that still fit — avoids shedding a working
+         load just to reserve budget for a higher-priority consumer that is off (or stuck).
+      2) Fill remaining budget with off consumers by priority.
+
+    ``exclude_ids`` skips consumers entirely (e.g. turn-on cooldown after no-effect), so
+    they do not hold budget slots while they cannot be started.
 
     When solar/house/max_discharge are provided, gate on *projected* discharge after the
     new load (house+extra), not only the current marginal snapshot (which is 0 whenever
@@ -309,6 +522,7 @@ def select_learned_consumers(
     d_head = max(0.0, discharge_headroom_kw)
     m = max(0.0, min(1.0, marginal_battery_per_kw))
     on = set(currently_on or ())
+    exclude = set(exclude_ids or ())
     use_projected = (
         solar_production_kw is not None
         and house_consumption_kw is not None
@@ -317,12 +531,16 @@ def select_learned_consumers(
     )
 
     safety = max(0.0, float(CONSUMER_DISCHARGE_HEADROOM_SAFETY_KW))
-    for eid in consumers_ordered:
+
+    def _try_add(eid: str) -> bool:
+        nonlocal total_learned
+        if eid in selected or eid in exclude:
+            return False
         kw = learned_kw.get(eid)
         if kw is None or eid not in learned_kw:
-            continue
+            return False
         if total_learned + kw - budget > 1e-6:
-            continue
+            return False
         if use_projected:
             tentative = selected | {eid}
             extra_new = sum(
@@ -336,13 +554,21 @@ def select_learned_consumers(
                 extra_load_kw=extra_new,
                 safety_kw=safety,
             ):
-                continue
+                return False
         else:
             load_on_battery = (total_learned + kw) * m
             if load_on_battery + safety - d_head > 1e-6:
-                continue
+                return False
         selected.add(eid)
         total_learned += kw
+        return True
+
+    for eid in consumers_ordered:
+        if eid in on:
+            _try_add(eid)
+    for eid in consumers_ordered:
+        if eid not in on:
+            _try_add(eid)
 
     return selected
 

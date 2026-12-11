@@ -165,6 +165,62 @@ def test_wasting_not_in_target_sets_min_off_cooldown(lm_mod) -> None:
     asyncio.run(_run())
 
 
+def test_wasting_not_in_target_skips_user_manual_on(lm_mod) -> None:
+    """User-started learned load is not shed as wasting_not_in_target."""
+
+    async def _run() -> None:
+        hass = _FakeHass()
+        eid = "switch.mpzr_khvm_khdr_bnvt"
+        hass.states.set(eid, "on")
+        mgr = lm_mod.LoadManager(hass, [eid], [], delay_minutes=5)
+        # Not in managed list → user/manual turn-on.
+        ctx = lm_mod.WastingContext(
+            consumers_ordered=[eid],
+            learned_kw={eid: 2.0},
+            learned_target=set(),
+            discharge_headroom_kw=10.0,
+            marginal_battery_per_kw=0.0,
+        )
+        await mgr._apply_wasting_budget(ctx, None)
+        assert hass.states.get(eid).state == "on"
+        assert not any(c[1] == "turn_off" for c in hass.services.calls)
+
+    asyncio.run(_run())
+
+
+def test_turn_on_no_effect_sets_cooldown_and_blocked_off_ids(lm_mod) -> None:
+    """Failed turn_on frees the consumer from target via cooldown block list."""
+
+    async def _run() -> None:
+        hass = _FakeHass()
+        eid = "switch.stuck"
+        # Service call succeeds but state stays off (no effect).
+        hass.states.set(eid, "off")
+
+        class _NoEffectServices(_FakeServices):
+            async def async_call(
+                self, domain: str, service: str, data: dict[str, Any], blocking: bool = False
+            ) -> None:
+                self.calls.append((domain, service, data))
+                # Intentionally do not flip state on turn_on.
+
+        hass.services = _NoEffectServices(hass.states)
+        mgr = lm_mod.LoadManager(hass, [eid], [], delay_minutes=5)
+        ctx = lm_mod.WastingContext(
+            consumers_ordered=[eid],
+            learned_kw={eid: 2.0},
+            learned_target={eid},
+            discharge_headroom_kw=10.0,
+            marginal_battery_per_kw=0.0,
+        )
+        await mgr._apply_wasting_budget(ctx, None)
+        assert hass.states.get(eid).state == "off"
+        assert mgr._is_under_turn_on_cooldown(eid, now_utc=datetime.now(timezone.utc))
+        assert eid in mgr.turn_on_blocked_off_ids()
+
+    asyncio.run(_run())
+
+
 def test_discharge_shed_uses_min_off_floor(lm_mod) -> None:
     hass = _FakeHass()
     mgr = lm_mod.LoadManager(hass, ["switch.dvd"], [], delay_minutes=5)

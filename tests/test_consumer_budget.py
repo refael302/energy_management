@@ -8,12 +8,129 @@ from energy_manager.const import (
     DISCHARGE_HEADROOM_FRACTION,
 )
 from energy_manager.engine.consumer_budget import (
+    ConsumerBudgetCeilings,
     battery_load_delta_kw,
+    compose_raw_budget_kw,
     fits_discharge_ceiling_after_extra,
+    full_battery_clip_headroom_kw,
+    full_battery_clip_stage1,
+    full_battery_clipping,
     next_unlearned_for_sampling,
     operational_discharge_ceiling_kw,
     select_learned_consumers,
+    solar_absorption_blocked,
 )
+
+
+def test_full_battery_clip_stage1_accounts_for_inverter_self_consumption() -> None:
+    # House 300 W, charge 0, measured solar 600 W → explained by inverter ~300 W.
+    assert full_battery_clip_stage1(
+        battery_soc_percent=96.0,
+        battery_power_kw=0.0,
+        solar_production_kw=0.6,
+        house_consumption_kw=0.3,
+    )
+    # Charge above 100 W → not stage1
+    assert not full_battery_clip_stage1(
+        battery_soc_percent=96.0,
+        battery_power_kw=-0.2,
+        solar_production_kw=0.6,
+        house_consumption_kw=0.3,
+    )
+    # Real surplus (PV ≫ house+inverter) → not stage1
+    assert not full_battery_clip_stage1(
+        battery_soc_percent=96.0,
+        battery_power_kw=0.0,
+        solar_production_kw=8.0,
+        house_consumption_kw=2.0,
+    )
+
+
+def test_full_battery_clipping_needs_forecast_ge_measured() -> None:
+    # Stage1 ok, forecast says more PV available than measured → clip
+    assert full_battery_clipping(
+        battery_soc_percent=100.0,
+        battery_power_kw=0.0,
+        solar_production_kw=0.6,
+        house_consumption_kw=0.3,
+        forecast_current_hour_kw=7.0,
+    )
+    # Forecast below measured → not clip
+    assert not full_battery_clipping(
+        battery_soc_percent=100.0,
+        battery_power_kw=0.0,
+        solar_production_kw=0.6,
+        house_consumption_kw=0.3,
+        forecast_current_hour_kw=0.4,
+    )
+    # No forecast → not clip
+    assert not full_battery_clipping(
+        battery_soc_percent=100.0,
+        battery_power_kw=0.0,
+        solar_production_kw=0.6,
+        house_consumption_kw=0.3,
+        forecast_current_hour_kw=None,
+    )
+
+
+def test_full_battery_clip_headroom_is_forecast_minus_house() -> None:
+    assert full_battery_clip_headroom_kw(
+        house_consumption_kw=3.0, forecast_current_hour_kw=7.0
+    ) == 4.0
+
+
+def test_solar_absorption_blocked_when_charging_at_max() -> None:
+    assert solar_absorption_blocked(
+        solar_production_kw=10.0,
+        house_consumption_kw=2.0,
+        battery_power_kw=-5.0,
+        max_battery_charge_kw=5.0,
+        battery_soc_percent=80.0,
+    )
+
+
+def test_solar_absorption_blocked_full_battery_via_forecast() -> None:
+    assert solar_absorption_blocked(
+        solar_production_kw=0.6,
+        house_consumption_kw=0.3,
+        battery_power_kw=0.0,
+        max_battery_charge_kw=5.0,
+        battery_soc_percent=100.0,
+        forecast_current_hour_kw=8.0,
+    )
+    # Visible surplus without PV≈(house+inverter) is NOT full-battery clip
+    assert not solar_absorption_blocked(
+        solar_production_kw=8.0,
+        house_consumption_kw=2.0,
+        battery_power_kw=0.0,
+        max_battery_charge_kw=5.0,
+        battery_soc_percent=100.0,
+        forecast_current_hour_kw=8.0,
+    )
+
+
+def test_compose_bypasses_strategic_when_absorption_blocked() -> None:
+    """Full battery + PV surplus must not be choked by the 3 kW strategic tier."""
+    ceilings = ConsumerBudgetCeilings(
+        instant_kw=6.0,
+        strategic_kw=0.0,  # negative daily margin would normally force 0
+        night_spread_kw=80.0,
+        discharge_kw=80.0,
+        solar_absorption_blocked=True,
+    )
+    assert compose_raw_budget_kw(
+        ceilings, marginal_battery_per_kw=0.0, battery_discharging_kw=0.0
+    ) == 6.0
+    ceilings_no_clip = ConsumerBudgetCeilings(
+        instant_kw=6.0,
+        strategic_kw=3.0,
+        night_spread_kw=80.0,
+        discharge_kw=80.0,
+        solar_absorption_blocked=False,
+    )
+    assert compose_raw_budget_kw(
+        ceilings_no_clip, marginal_battery_per_kw=0.0, battery_discharging_kw=0.0
+    ) == 3.0
 
 
 def test_select_learned_consumers_respects_discharge_safety_slack() -> None:
@@ -111,6 +228,37 @@ def test_select_does_not_double_count_already_on() -> None:
         currently_on=set(),  # wrongly treat as off → double count vs house
     )
     assert sel_double == set()
+
+
+def test_select_prefers_currently_on_over_higher_priority_off() -> None:
+    """Keep a fitting on load; do not reserve its slot for a higher-priority off consumer."""
+    ordered = ["switch.high", "switch.girls"]
+    learned = {"switch.high": 2.0, "switch.girls": 2.0}
+    sel = select_learned_consumers(
+        ordered,
+        learned,
+        budget_kw=2.5,
+        discharge_headroom_kw=80.0,
+        marginal_battery_per_kw=0.0,
+        currently_on={"switch.girls"},
+    )
+    assert sel == {"switch.girls"}
+
+
+def test_select_exclude_ids_frees_budget_for_next() -> None:
+    """Stuck / cooldown consumers must not hold learned_target budget."""
+    ordered = ["switch.stuck", "switch.girls"]
+    learned = {"switch.stuck": 2.0, "switch.girls": 2.0}
+    sel = select_learned_consumers(
+        ordered,
+        learned,
+        budget_kw=2.5,
+        discharge_headroom_kw=80.0,
+        marginal_battery_per_kw=0.0,
+        currently_on=set(),
+        exclude_ids={"switch.stuck"},
+    )
+    assert sel == {"switch.girls"}
 
 
 def test_fits_discharge_ceiling_helper() -> None:

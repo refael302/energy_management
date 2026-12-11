@@ -55,6 +55,8 @@ class EnergyModel:
     # Forecast inputs (from forecast engine)
     forecast_next_hour_kwh: float = 0.0
     forecast_today_remaining_kwh: float = 0.0
+    # Expected PV power (kW) for the current local clock hour; 0 if unavailable.
+    forecast_current_hour_kw: float = 0.0
     forecast_available: bool = True
 
     # Time until end of day (hours)
