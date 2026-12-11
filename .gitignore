@@ -2,6 +2,7 @@
 *.bat
 !commit.bat
 !push_to_github.bat
+!pull_from_github.bat
 *.cmd
 
 # Python
