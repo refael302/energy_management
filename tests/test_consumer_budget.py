@@ -113,6 +113,37 @@ def test_select_does_not_double_count_already_on() -> None:
     assert sel_double == set()
 
 
+def test_select_prefers_currently_on_over_higher_priority_off() -> None:
+    """Keep a fitting on load; do not reserve its slot for a higher-priority off consumer."""
+    ordered = ["switch.high", "switch.girls"]
+    learned = {"switch.high": 2.0, "switch.girls": 2.0}
+    sel = select_learned_consumers(
+        ordered,
+        learned,
+        budget_kw=2.5,
+        discharge_headroom_kw=80.0,
+        marginal_battery_per_kw=0.0,
+        currently_on={"switch.girls"},
+    )
+    assert sel == {"switch.girls"}
+
+
+def test_select_exclude_ids_frees_budget_for_next() -> None:
+    """Stuck / cooldown consumers must not hold learned_target budget."""
+    ordered = ["switch.stuck", "switch.girls"]
+    learned = {"switch.stuck": 2.0, "switch.girls": 2.0}
+    sel = select_learned_consumers(
+        ordered,
+        learned,
+        budget_kw=2.5,
+        discharge_headroom_kw=80.0,
+        marginal_battery_per_kw=0.0,
+        currently_on=set(),
+        exclude_ids={"switch.stuck"},
+    )
+    assert sel == {"switch.girls"}
+
+
 def test_fits_discharge_ceiling_helper() -> None:
     assert fits_discharge_ceiling_after_extra(
         solar_production_kw=0.0,

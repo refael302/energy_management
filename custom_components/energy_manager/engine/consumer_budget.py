@@ -293,9 +293,18 @@ def select_learned_consumers(
     battery_discharge_kw: float | None = None,
     max_battery_discharge_kw: float | None = None,
     currently_on: set[str] | frozenset[str] | None = None,
+    exclude_ids: set[str] | frozenset[str] | None = None,
 ) -> set[str]:
     """
-    Greedy by priority order: add consumer if sum learned_kw <= budget and discharge path allows.
+    Greedy selection under budget + discharge gates.
+
+    Two passes (each in config priority order):
+      1) Keep currently-on learned consumers that still fit — avoids shedding a working
+         load just to reserve budget for a higher-priority consumer that is off (or stuck).
+      2) Fill remaining budget with off consumers by priority.
+
+    ``exclude_ids`` skips consumers entirely (e.g. turn-on cooldown after no-effect), so
+    they do not hold budget slots while they cannot be started.
 
     When solar/house/max_discharge are provided, gate on *projected* discharge after the
     new load (house+extra), not only the current marginal snapshot (which is 0 whenever
@@ -309,6 +318,7 @@ def select_learned_consumers(
     d_head = max(0.0, discharge_headroom_kw)
     m = max(0.0, min(1.0, marginal_battery_per_kw))
     on = set(currently_on or ())
+    exclude = set(exclude_ids or ())
     use_projected = (
         solar_production_kw is not None
         and house_consumption_kw is not None
@@ -317,12 +327,16 @@ def select_learned_consumers(
     )
 
     safety = max(0.0, float(CONSUMER_DISCHARGE_HEADROOM_SAFETY_KW))
-    for eid in consumers_ordered:
+
+    def _try_add(eid: str) -> bool:
+        nonlocal total_learned
+        if eid in selected or eid in exclude:
+            return False
         kw = learned_kw.get(eid)
         if kw is None or eid not in learned_kw:
-            continue
+            return False
         if total_learned + kw - budget > 1e-6:
-            continue
+            return False
         if use_projected:
             tentative = selected | {eid}
             extra_new = sum(
@@ -336,13 +350,21 @@ def select_learned_consumers(
                 extra_load_kw=extra_new,
                 safety_kw=safety,
             ):
-                continue
+                return False
         else:
             load_on_battery = (total_learned + kw) * m
             if load_on_battery + safety - d_head > 1e-6:
-                continue
+                return False
         selected.add(eid)
         total_learned += kw
+        return True
+
+    for eid in consumers_ordered:
+        if eid in on:
+            _try_add(eid)
+    for eid in consumers_ordered:
+        if eid not in on:
+            _try_add(eid)
 
     return selected
 

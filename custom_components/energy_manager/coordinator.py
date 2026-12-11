@@ -941,6 +941,11 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     for eid in consumer_list
                     if (st := self.hass.states.get(eid)) is not None and st.state == "on"
                 }
+                # Off consumers under turn-on cooldown (e.g. turn_on no effect) must not
+                # reserve learned_target budget while they cannot start.
+                exclude_from_target = set(
+                    self.load_manager.turn_on_blocked_off_ids()
+                )
                 solar_kw = float(self.model.solar_production_kw)
                 house_kw = float(self.model.house_consumption_kw)
                 max_dis_kw = float(self.model.max_battery_discharge_kw)
@@ -955,6 +960,7 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     battery_discharge_kw=discharge_kw,
                     max_battery_discharge_kw=max_dis_kw,
                     currently_on=currently_on,
+                    exclude_ids=exclude_from_target,
                 )
                 pv_guard: list[float] = []
                 time_guard: list[str] = []
