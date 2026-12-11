@@ -14,8 +14,9 @@ When solar cannot be absorbed by the battery (charge at max current, or full-bat
 confirmed by hourly forecast), compose_raw_budget_kw bypasses strategic/night-spread caps
 so unused PV is wasted into consumers (goal: keep the battery full).
 
-Full-battery clip (curtailable inverters often report PV≈house):
-  stage1: SOC≥95%, charge 0–100 W, PV within ±10% of house;
+Full-battery clip (curtailable inverters; measured PV often ≈ house + inverter draw):
+  stage1: SOC≥95%, charge 0–100 W, and
+          (0.9 × PV) within ±10% of (house + 0.3 kW inverter self-consumption);
   stage2: forecast kW for this hour ≥ measured PV → clipping confirmed;
   budget headroom ≈ forecast_hour_kw − house_kw.
 """
@@ -36,7 +37,9 @@ from ..const import (
     CONSUMER_UNLEARNED_ASSUMED_KW,
     DISCHARGE_HEADROOM_FRACTION,
     FULL_BATTERY_CLIP_CHARGE_MAX_KW,
+    FULL_BATTERY_CLIP_INVERTER_SELF_KW,
     FULL_BATTERY_CLIP_MIN_SOC_PERCENT,
+    FULL_BATTERY_CLIP_PV_FACTOR,
     FULL_BATTERY_CLIP_PV_HOUSE_TOLERANCE,
     MIN_EFFECTIVE_MAX_BATTERY_POWER_KW,
     MARGIN_HIGH_THRESHOLD,
@@ -84,19 +87,45 @@ def charging_at_max_rate(
     return _charge_kw(battery_power_kw) >= _CHARGE_AT_MAX_FRACTION * max_c
 
 
+def pv_matches_local_sink(
+    solar_production_kw: float,
+    house_consumption_kw: float,
+    *,
+    pv_factor: float = FULL_BATTERY_CLIP_PV_FACTOR,
+    inverter_self_kw: float = FULL_BATTERY_CLIP_INVERTER_SELF_KW,
+    tolerance: float = FULL_BATTERY_CLIP_PV_HOUSE_TOLERANCE,
+) -> bool:
+    """
+    True when measured PV is explained by house load + inverter self-consumption.
+
+    clip_pv = pv_factor × solar
+    load_cmp = house + inverter_self_kw
+    Match when |clip_pv − load_cmp| / max(clip_pv, load_cmp) ≤ tolerance.
+
+    Example: house 0.3 kW, charge 0, solar 0.6 kW → clip 0.54 vs load 0.6 (within 10%).
+    """
+    solar = max(0.0, float(solar_production_kw))
+    house = max(0.0, float(house_consumption_kw))
+    clip_pv = max(0.0, float(pv_factor)) * solar
+    load_cmp = house + max(0.0, float(inverter_self_kw))
+    denom = max(clip_pv, load_cmp)
+    if denom < _MIN_SOLAR_FOR_INVERTER_HEADROOM_KW:
+        return False
+    return abs(clip_pv - load_cmp) / denom <= max(0.0, float(tolerance))
+
+
+# Back-compat alias for older tests / imports.
 def pv_matches_house_load(
     solar_production_kw: float,
     house_consumption_kw: float,
     *,
     tolerance: float = FULL_BATTERY_CLIP_PV_HOUSE_TOLERANCE,
 ) -> bool:
-    """True when measured PV ≈ house within relative tolerance (all PV goes to load)."""
-    solar = max(0.0, float(solar_production_kw))
-    house = max(0.0, float(house_consumption_kw))
-    denom = max(solar, house)
-    if denom < _MIN_SOLAR_FOR_INVERTER_HEADROOM_KW:
-        return False
-    return abs(solar - house) / denom <= max(0.0, float(tolerance))
+    return pv_matches_local_sink(
+        solar_production_kw,
+        house_consumption_kw,
+        tolerance=tolerance,
+    )
 
 
 def full_battery_clip_stage1(
@@ -110,7 +139,8 @@ def full_battery_clip_stage1(
 ) -> bool:
     """
     Preconditions for full-battery PV clip (before forecast confirm):
-      SOC at/above full, charge into battery in [0, 100 W], not discharging, PV≈house.
+      SOC at/above full, charge into battery in [0, 100 W], not discharging,
+      and (0.9×PV) ≈ (house + inverter self-consumption).
     """
     if float(battery_soc_percent) + 1e-9 < float(min_soc_percent):
         return False
@@ -120,7 +150,7 @@ def full_battery_clip_stage1(
     charge = _charge_kw(battery_power_kw)
     if charge - float(charge_max_kw) > 1e-9:
         return False
-    return pv_matches_house_load(solar_production_kw, house_consumption_kw)
+    return pv_matches_local_sink(solar_production_kw, house_consumption_kw)
 
 
 def full_battery_clipping(

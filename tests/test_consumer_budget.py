@@ -22,21 +22,22 @@ from energy_manager.engine.consumer_budget import (
 )
 
 
-def test_full_battery_clip_stage1_requires_soc_tiny_charge_pv_near_house() -> None:
+def test_full_battery_clip_stage1_accounts_for_inverter_self_consumption() -> None:
+    # House 300 W, charge 0, measured solar 600 W → explained by inverter ~300 W.
     assert full_battery_clip_stage1(
         battery_soc_percent=96.0,
         battery_power_kw=0.0,
-        solar_production_kw=3.0,
-        house_consumption_kw=3.1,
+        solar_production_kw=0.6,
+        house_consumption_kw=0.3,
     )
     # Charge above 100 W → not stage1
     assert not full_battery_clip_stage1(
         battery_soc_percent=96.0,
         battery_power_kw=-0.2,
-        solar_production_kw=3.0,
-        house_consumption_kw=3.0,
+        solar_production_kw=0.6,
+        house_consumption_kw=0.3,
     )
-    # PV far from house → not stage1
+    # Real surplus (PV ≫ house+inverter) → not stage1
     assert not full_battery_clip_stage1(
         battery_soc_percent=96.0,
         battery_power_kw=0.0,
@@ -50,24 +51,24 @@ def test_full_battery_clipping_needs_forecast_ge_measured() -> None:
     assert full_battery_clipping(
         battery_soc_percent=100.0,
         battery_power_kw=0.0,
-        solar_production_kw=3.0,
-        house_consumption_kw=3.0,
+        solar_production_kw=0.6,
+        house_consumption_kw=0.3,
         forecast_current_hour_kw=7.0,
     )
     # Forecast below measured → not clip
     assert not full_battery_clipping(
         battery_soc_percent=100.0,
         battery_power_kw=0.0,
-        solar_production_kw=3.0,
-        house_consumption_kw=3.0,
-        forecast_current_hour_kw=2.0,
+        solar_production_kw=0.6,
+        house_consumption_kw=0.3,
+        forecast_current_hour_kw=0.4,
     )
     # No forecast → not clip
     assert not full_battery_clipping(
         battery_soc_percent=100.0,
         battery_power_kw=0.0,
-        solar_production_kw=3.0,
-        house_consumption_kw=3.0,
+        solar_production_kw=0.6,
+        house_consumption_kw=0.3,
         forecast_current_hour_kw=None,
     )
 
@@ -90,14 +91,14 @@ def test_solar_absorption_blocked_when_charging_at_max() -> None:
 
 def test_solar_absorption_blocked_full_battery_via_forecast() -> None:
     assert solar_absorption_blocked(
-        solar_production_kw=3.0,
-        house_consumption_kw=3.0,
+        solar_production_kw=0.6,
+        house_consumption_kw=0.3,
         battery_power_kw=0.0,
         max_battery_charge_kw=5.0,
         battery_soc_percent=100.0,
         forecast_current_hour_kw=8.0,
     )
-    # Visible surplus without PV≈house is NOT full-battery clip (needs stage1)
+    # Visible surplus without PV≈(house+inverter) is NOT full-battery clip
     assert not solar_absorption_blocked(
         solar_production_kw=8.0,
         house_consumption_kw=2.0,
