@@ -829,11 +829,23 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.model.hours_until_first_pv = getattr(
                     forecast, "hours_until_first_pv", 0.0
                 )
+                hour_idx = int(getattr(forecast, "forecast_current_hour_index", -1))
+                full_hourly = list(
+                    getattr(forecast, "forecast_today_full_hourly_kw", []) or []
+                )
+                if 0 <= hour_idx < len(full_hourly):
+                    self.model.forecast_current_hour_kw = float(full_hourly[hour_idx])
+                else:
+                    # Fallback: engine's instantaneous expected power for "now".
+                    self.model.forecast_current_hour_kw = float(
+                        getattr(forecast, "forecast_current_power_kw", 0.0) or 0.0
+                    )
             else:
                 self.model.forecast_next_hour_kwh = 0.0
                 self.model.forecast_today_remaining_kwh = 0.0
                 self.model.forecast_tomorrow_kwh = 0.0
                 self.model.hours_until_first_pv = 0.0
+                self.model.forecast_current_hour_kw = 0.0
             self.model.hours_until_eod = _hours_until_sunset(self.hass)
             hours_until_sunrise = _hours_until_sunrise(self.hass)
             self.model.hours_until_sunrise = hours_until_sunrise

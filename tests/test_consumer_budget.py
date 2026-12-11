@@ -12,6 +12,9 @@ from energy_manager.engine.consumer_budget import (
     battery_load_delta_kw,
     compose_raw_budget_kw,
     fits_discharge_ceiling_after_extra,
+    full_battery_clip_headroom_kw,
+    full_battery_clip_stage1,
+    full_battery_clipping,
     next_unlearned_for_sampling,
     operational_discharge_ceiling_kw,
     select_learned_consumers,
@@ -19,21 +22,60 @@ from energy_manager.engine.consumer_budget import (
 )
 
 
-def test_solar_absorption_blocked_when_battery_full_and_pv_surplus() -> None:
-    assert solar_absorption_blocked(
+def test_full_battery_clip_stage1_requires_soc_tiny_charge_pv_near_house() -> None:
+    assert full_battery_clip_stage1(
+        battery_soc_percent=96.0,
+        battery_power_kw=0.0,
+        solar_production_kw=3.0,
+        house_consumption_kw=3.1,
+    )
+    # Charge above 100 W → not stage1
+    assert not full_battery_clip_stage1(
+        battery_soc_percent=96.0,
+        battery_power_kw=-0.2,
+        solar_production_kw=3.0,
+        house_consumption_kw=3.0,
+    )
+    # PV far from house → not stage1
+    assert not full_battery_clip_stage1(
+        battery_soc_percent=96.0,
+        battery_power_kw=0.0,
         solar_production_kw=8.0,
         house_consumption_kw=2.0,
-        battery_power_kw=0.0,
-        max_battery_charge_kw=5.0,
+    )
+
+
+def test_full_battery_clipping_needs_forecast_ge_measured() -> None:
+    # Stage1 ok, forecast says more PV available than measured → clip
+    assert full_battery_clipping(
         battery_soc_percent=100.0,
-    )
-    assert not solar_absorption_blocked(
-        solar_production_kw=8.0,
-        house_consumption_kw=2.0,
         battery_power_kw=0.0,
-        max_battery_charge_kw=5.0,
-        battery_soc_percent=70.0,
+        solar_production_kw=3.0,
+        house_consumption_kw=3.0,
+        forecast_current_hour_kw=7.0,
     )
+    # Forecast below measured → not clip
+    assert not full_battery_clipping(
+        battery_soc_percent=100.0,
+        battery_power_kw=0.0,
+        solar_production_kw=3.0,
+        house_consumption_kw=3.0,
+        forecast_current_hour_kw=2.0,
+    )
+    # No forecast → not clip
+    assert not full_battery_clipping(
+        battery_soc_percent=100.0,
+        battery_power_kw=0.0,
+        solar_production_kw=3.0,
+        house_consumption_kw=3.0,
+        forecast_current_hour_kw=None,
+    )
+
+
+def test_full_battery_clip_headroom_is_forecast_minus_house() -> None:
+    assert full_battery_clip_headroom_kw(
+        house_consumption_kw=3.0, forecast_current_hour_kw=7.0
+    ) == 4.0
 
 
 def test_solar_absorption_blocked_when_charging_at_max() -> None:
@@ -43,6 +85,26 @@ def test_solar_absorption_blocked_when_charging_at_max() -> None:
         battery_power_kw=-5.0,
         max_battery_charge_kw=5.0,
         battery_soc_percent=80.0,
+    )
+
+
+def test_solar_absorption_blocked_full_battery_via_forecast() -> None:
+    assert solar_absorption_blocked(
+        solar_production_kw=3.0,
+        house_consumption_kw=3.0,
+        battery_power_kw=0.0,
+        max_battery_charge_kw=5.0,
+        battery_soc_percent=100.0,
+        forecast_current_hour_kw=8.0,
+    )
+    # Visible surplus without PV≈house is NOT full-battery clip (needs stage1)
+    assert not solar_absorption_blocked(
+        solar_production_kw=8.0,
+        house_consumption_kw=2.0,
+        battery_power_kw=0.0,
+        max_battery_charge_kw=5.0,
+        battery_soc_percent=100.0,
+        forecast_current_hour_kw=8.0,
     )
 
 
