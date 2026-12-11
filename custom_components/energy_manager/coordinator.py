@@ -1551,6 +1551,9 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "strategic_kw": budget_ceilings.strategic_kw,
                     "night_spread_kw": budget_ceilings.night_spread_kw,
                     "discharge_kw": budget_ceilings.discharge_kw,
+                    "solar_absorption_blocked": bool(
+                        budget_ceilings.solar_absorption_blocked
+                    ),
                 }
                 if budget_ceilings is not None
                 else None,

@@ -8,12 +8,66 @@ from energy_manager.const import (
     DISCHARGE_HEADROOM_FRACTION,
 )
 from energy_manager.engine.consumer_budget import (
+    ConsumerBudgetCeilings,
     battery_load_delta_kw,
+    compose_raw_budget_kw,
     fits_discharge_ceiling_after_extra,
     next_unlearned_for_sampling,
     operational_discharge_ceiling_kw,
     select_learned_consumers,
+    solar_absorption_blocked,
 )
+
+
+def test_solar_absorption_blocked_when_battery_full_and_pv_surplus() -> None:
+    assert solar_absorption_blocked(
+        solar_production_kw=8.0,
+        house_consumption_kw=2.0,
+        battery_power_kw=0.0,
+        max_battery_charge_kw=5.0,
+        battery_soc_percent=100.0,
+    )
+    assert not solar_absorption_blocked(
+        solar_production_kw=8.0,
+        house_consumption_kw=2.0,
+        battery_power_kw=0.0,
+        max_battery_charge_kw=5.0,
+        battery_soc_percent=70.0,
+    )
+
+
+def test_solar_absorption_blocked_when_charging_at_max() -> None:
+    assert solar_absorption_blocked(
+        solar_production_kw=10.0,
+        house_consumption_kw=2.0,
+        battery_power_kw=-5.0,
+        max_battery_charge_kw=5.0,
+        battery_soc_percent=80.0,
+    )
+
+
+def test_compose_bypasses_strategic_when_absorption_blocked() -> None:
+    """Full battery + PV surplus must not be choked by the 3 kW strategic tier."""
+    ceilings = ConsumerBudgetCeilings(
+        instant_kw=6.0,
+        strategic_kw=0.0,  # negative daily margin would normally force 0
+        night_spread_kw=80.0,
+        discharge_kw=80.0,
+        solar_absorption_blocked=True,
+    )
+    assert compose_raw_budget_kw(
+        ceilings, marginal_battery_per_kw=0.0, battery_discharging_kw=0.0
+    ) == 6.0
+    ceilings_no_clip = ConsumerBudgetCeilings(
+        instant_kw=6.0,
+        strategic_kw=3.0,
+        night_spread_kw=80.0,
+        discharge_kw=80.0,
+        solar_absorption_blocked=False,
+    )
+    assert compose_raw_budget_kw(
+        ceilings_no_clip, marginal_battery_per_kw=0.0, battery_discharging_kw=0.0
+    ) == 3.0
 
 
 def test_select_learned_consumers_respects_discharge_safety_slack() -> None:
