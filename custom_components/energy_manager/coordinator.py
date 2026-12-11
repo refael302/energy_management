@@ -698,7 +698,15 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             fp = forecast_config_fingerprint(current_config)
             if self._forecast_disk_cache is None:
-                self._forecast_disk_cache = await self._forecast_store.async_load()
+                try:
+                    loaded = await self._forecast_store.async_load()
+                    # Use {} so a failed/empty load is not retried every tick.
+                    self._forecast_disk_cache = loaded if loaded is not None else {}
+                except Exception as e:
+                    _LOGGER.warning(
+                        "Forecast disk cache load failed; continuing without it: %s", e
+                    )
+                    self._forecast_disk_cache = {}
 
             now_ha = dt_util.now()
 

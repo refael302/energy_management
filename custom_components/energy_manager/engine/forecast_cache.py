@@ -16,10 +16,9 @@ from ..const import DOMAIN
 _LOGGER = logging.getLogger(__name__)
 
 FORECAST_DISK_CACHE_VERSION = 2
-# Bumped with azimuth UI→pvlib conversion so stale wrong-azimuth series are discarded.
-# v2: solar position evaluated at slot label − 30 min (Open-Meteo preceding-hour mean),
-# which changes the shape of cached kW series → invalidate older disk caches.
-# (Fingerprint bump rather than Store version bump: Store has no migrate func.)
+# v2: azimuth UI→pvlib + solar position at slot label − 30 min (Open-Meteo preceding-hour
+# mean). Stale v1 disk series are discarded via Store migrate (not reused).
+# Fingerprint also invalidates when geometry/PR/convention changes within the same Store version.
 _FORECAST_AZIMUTH_CONVENTION = "ui_south_zero_v1+solpos_mid_hour_v2"
 
 
@@ -38,10 +37,31 @@ def forecast_config_fingerprint(config: dict[str, Any]) -> str:
     return hashlib.sha256(raw).hexdigest()[:24]
 
 
+class ForecastHourlyStore(Store):
+    """HA Store for hourly PV series; major bumps must implement migrate."""
+
+    async def _async_migrate_func(
+        self,
+        old_major_version: int,
+        old_minor_version: int,
+        old_data: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        # v1 → v2: series shape changed; drop cache and refetch on next successful API call.
+        _LOGGER.info(
+            "Discarding forecast disk cache during migrate %s.%s → %s (entry key=%s)",
+            old_major_version,
+            old_minor_version,
+            FORECAST_DISK_CACHE_VERSION,
+            self.key,
+        )
+        return None
+
+
 def create_forecast_store(hass: HomeAssistant, entry_id: str) -> Store:
     """One Store file per config entry under .storage/."""
-    return Store(hass, FORECAST_DISK_CACHE_VERSION, f"{DOMAIN}.{entry_id}.forecast_hourly")
-
+    return ForecastHourlyStore(
+        hass, FORECAST_DISK_CACHE_VERSION, f"{DOMAIN}.{entry_id}.forecast_hourly"
+    )
 
 def stored_series_covers_now(times_iso: list[str], hass: HomeAssistant, now: datetime) -> bool:
     """True if current time falls within the cached hourly window (with 1h slack)."""
