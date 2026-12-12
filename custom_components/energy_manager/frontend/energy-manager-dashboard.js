@@ -1,15 +1,13 @@
 /*
- * Energy Manager – Lovelace dashboard strategy (v1).
+ * Energy Manager – Lovelace dashboard strategy.
  *
- * Usage: create a dashboard, then in its raw configuration editor set
+ * Usage:
  *   strategy:
  *     type: custom:energy-manager
- *     entry_id: <optional config entry id>
+ *     entry_id: <optional>
  *
- * SSOT: this file only lays out existing entities. It performs no energy
- * calculations; every value shown comes from Energy Manager entities.
- * Entity IDs are resolved server-side (websocket energy_manager/dashboard_map)
- * from stable unique_ids, so renamed entities keep working.
+ * SSOT: layout only — values come from Energy Manager entities.
+ * Entity IDs resolved via websocket energy_manager/dashboard_map (unique_id).
  */
 
 const TXT = {
@@ -22,10 +20,6 @@ const TXT = {
     status: "Status",
     now: "Right now",
     today: "Today",
-    decision: "Decision",
-    battery: "Battery",
-    solar: "Solar",
-    house: "House",
     history: "Last 24 hours",
     alerts: "Last alert",
     no_entry: "Energy Manager is not set up (or not loaded yet).",
@@ -33,6 +27,44 @@ const TXT = {
     auto_control: "Auto control",
     overrides: "Manual overrides",
     diagnostics: "Diagnostics",
+    mode: "Mode",
+    strategy: "Strategy",
+    reserve: "Reserve",
+    modeReason: "Mode reason",
+    strategyReason: "Strategy reason",
+    battery: "Battery",
+    solar: "Solar",
+    house: "House",
+    batteryPower: "Battery power",
+    runtime: "Runtime",
+    timeToFull: "Time to full",
+    solarToday: "Solar today",
+    houseToday: "House today",
+    dischargeToday: "Discharge today",
+    wastingToday: "Wasting consumers",
+    fcNow: "Forecast now",
+    fcNextHour: "Next hour",
+    fcRemaining: "Remaining today",
+    fcTomorrow: "Tomorrow",
+    fcFullDay: "Forecast full day",
+    fcShortfall: "Below forecast",
+    pvSafe: "PV safe remaining",
+    needed: "Needed today",
+    margin: "Daily margin",
+    baseline: "Baseline",
+    consumersPower: "Consumers power",
+    learnedPower: "Learned power",
+    recommendOff: "Recommend off",
+    modeOverride: "Mode override",
+    manualMode: "Manual mode",
+    strategyOverride: "Strategy override",
+    manualStrategy: "Manual strategy",
+    batPowerState: "Battery power state",
+    batLimits: "Battery limits",
+    untilEod: "Hours to EOD",
+    untilSunrise: "Hours to sunrise",
+    untilPv: "Hours to first PV",
+    nightBridge: "Night bridge",
   },
   he: {
     title: "מנהל אנרגיה",
@@ -43,10 +75,6 @@ const TXT = {
     status: "מצב",
     now: "כרגע",
     today: "היום",
-    decision: "החלטה",
-    battery: "סוללה",
-    solar: "סולארי",
-    house: "בית",
     history: "24 שעות אחרונות",
     alerts: "התראה אחרונה",
     no_entry: "Energy Manager לא מוגדר (או שעדיין לא נטען).",
@@ -54,7 +82,87 @@ const TXT = {
     auto_control: "שליטה אוטומטית",
     overrides: "עקיפות ידניות",
     diagnostics: "אבחון",
+    mode: "מצב",
+    strategy: "אסטרטגיה",
+    reserve: "רזרבה",
+    modeReason: "סיבת מצב",
+    strategyReason: "סיבת אסטרטגיה",
+    battery: "סוללה",
+    solar: "סולארי",
+    house: "בית",
+    batteryPower: "הספק סוללה",
+    runtime: "זמן ריצה",
+    timeToFull: "זמן עד מלא",
+    solarToday: "סולארי היום",
+    houseToday: "צריכה היום",
+    dischargeToday: "פריקה היום",
+    wastingToday: "צרכנים בבזבוז",
+    fcNow: "תחזית עכשיו",
+    fcNextHour: "שעה הבאה",
+    fcRemaining: "נותר היום",
+    fcTomorrow: "מחר",
+    fcFullDay: "תחזית יום מלא",
+    fcShortfall: "מתחת לתחזית",
+    pvSafe: "PV בטוח שנותר",
+    needed: "נדרש היום",
+    margin: "מרווח יומי",
+    baseline: "בסיס",
+    consumersPower: "הספק צרכנים",
+    learnedPower: "הספק נלמד",
+    recommendOff: "מומלץ לכבות",
+    modeOverride: "עקיפת מצב",
+    manualMode: "מצב ידני",
+    strategyOverride: "עקיפת אסטרטגיה",
+    manualStrategy: "אסטרטגיה ידנית",
+    batPowerState: "מצב הספק סוללה",
+    batLimits: "מגבלות סוללה",
+    untilEod: "שעות עד סוף יום",
+    untilSunrise: "שעות עד זריחה",
+    untilPv: "שעות עד PV ראשון",
+    nightBridge: "גשר לילה",
   },
+};
+
+const LABELS = {
+  energy_manager_mode: "mode",
+  strategy_recommendation: "strategy",
+  battery_reserve_state: "reserve",
+  mode_reason: "modeReason",
+  strategy_reason: "strategyReason",
+  battery_soc: "battery",
+  solar_production_kw: "solar",
+  house_consumption_kw: "house",
+  battery_power_kw: "batteryPower",
+  battery_runtime_hhmm: "runtime",
+  battery_time_to_full_hhmm: "timeToFull",
+  stats_solar_energy_today_kwh: "solarToday",
+  stats_house_consumption_energy_today_kwh: "houseToday",
+  stats_battery_discharge_energy_today_kwh: "dischargeToday",
+  stats_wasting_consumer_energy_today_kwh: "wastingToday",
+  forecast_current_power_kw: "fcNow",
+  forecast_next_hour_kwh: "fcNextHour",
+  forecast_remaining_kwh: "fcRemaining",
+  forecast_tomorrow_kwh: "fcTomorrow",
+  stats_forecast_pv_full_day_kwh: "fcFullDay",
+  stats_pv_forecast_shortfall_today_kwh: "fcShortfall",
+  pv_remaining_today_safe_kwh: "pvSafe",
+  needed_energy_today_kwh: "needed",
+  daily_margin_kwh: "margin",
+  baseline_forecast_kw: "baseline",
+  consumer_total_actual_power: "consumersPower",
+  consumer_learned_power_kw: "learnedPower",
+  recommended_to_turn_off: "recommendOff",
+  manual_mode_override: "modeOverride",
+  manual_mode: "manualMode",
+  manual_strategy_override: "strategyOverride",
+  manual_strategy: "manualStrategy",
+  battery_power_state: "batPowerState",
+  battery_power_limits: "batLimits",
+  hours_until_eod: "untilEod",
+  hours_until_sunrise: "untilSunrise",
+  hours_until_first_pv: "untilPv",
+  night_bridge_relaxed: "nightBridge",
+  integration_last_alert: "alerts",
 };
 
 const pick = (hass) => {
@@ -63,11 +171,39 @@ const pick = (hass) => {
   return TXT[lang.startsWith("he") || lang === "iw" ? "he" : "en"];
 };
 
-// Keep only entries whose entity exists, so views never show broken cards.
-const present = (map, keys) =>
-  keys.map((k) => map[k]).filter((e) => typeof e === "string" && e);
+const presentPairs = (map, keys) =>
+  keys
+    .filter((k) => typeof map[k] === "string" && map[k])
+    .map((k) => ({ key: k, entity: map[k] }));
 
-const tile = (entity, name) => (name ? { type: "tile", entity, name } : { type: "tile", entity });
+const labelFor = (t, key) => t[LABELS[key]] || key;
+
+const namedRow = (t, key, entity) => ({ entity, name: labelFor(t, key) });
+
+const entitiesCard = (t, map, keys, title) => {
+  const rows = presentPairs(map, keys).map(({ key, entity }) => namedRow(t, key, entity));
+  if (!rows.length) return [];
+  const card = { type: "entities", entities: rows };
+  if (title) card.title = title;
+  return [card];
+};
+
+const tileGrid = (t, map, keys, columns) => {
+  const cards = presentPairs(map, keys).map(({ key, entity }) => ({
+    type: "tile",
+    entity,
+    name: labelFor(t, key),
+  }));
+  if (!cards.length) return [];
+  return [{ type: "grid", columns: columns || 2, square: false, cards }];
+};
+
+const hist = (t, map, keys, title) => {
+  const ents = presentPairs(map, keys).map(({ key, entity }) => namedRow(t, key, entity));
+  return ents.length
+    ? [{ type: "history-graph", title, hours_to_show: 24, entities: ents }]
+    : [];
+};
 
 class EnergyManagerDashboardStrategy extends HTMLElement {
   static async generate(config, hass) {
@@ -85,111 +221,79 @@ class EnergyManagerDashboardStrategy extends HTMLElement {
     if (!entry) {
       return {
         title: t.title,
-        views: [
-          {
-            title: t.overview,
-            cards: [{ type: "markdown", content: t.no_entry }],
-          },
-        ],
+        views: [{ title: t.overview, cards: [{ type: "markdown", content: t.no_entry }] }],
       };
     }
     const m = entry.entities || {};
-    const grid = (cards, columns) => ({ type: "grid", columns: columns || 2, square: false, cards });
-    const tiles = (keys) => present(m, keys).map((e) => tile(e));
-    const hist = (keys, title) => {
-      const ents = present(m, keys);
-      return ents.length
-        ? [{ type: "history-graph", title, hours_to_show: 24, entities: ents }]
-        : [];
-    };
 
-    const overview = {
+    const overviewCards = [
+      { type: "heading", heading: t.status },
+      ...entitiesCard(t, m, [
+        "energy_manager_mode",
+        "strategy_recommendation",
+        "battery_reserve_state",
+        "mode_reason",
+        "strategy_reason",
+      ]),
+      { type: "heading", heading: t.now },
+      ...presentPairs(m, ["battery_soc"]).map(({ entity }) => ({
+        type: "gauge",
+        entity,
+        name: t.battery,
+        min: 0,
+        max: 100,
+        severity: { red: 0, yellow: 20, green: 50 },
+      })),
+      ...tileGrid(
+        t,
+        m,
+        [
+          "solar_production_kw",
+          "house_consumption_kw",
+          "battery_power_kw",
+          "battery_runtime_hhmm",
+          "battery_time_to_full_hhmm",
+        ],
+        2
+      ),
+      { type: "heading", heading: t.today },
+      ...entitiesCard(t, m, [
+        "stats_solar_energy_today_kwh",
+        "stats_house_consumption_energy_today_kwh",
+        "stats_battery_discharge_energy_today_kwh",
+        "stats_wasting_consumer_energy_today_kwh",
+      ]),
+      ...hist(
+        t,
+        m,
+        ["solar_production_kw", "house_consumption_kw", "battery_power_kw", "battery_soc"],
+        t.history
+      ),
+      ...entitiesCard(t, m, ["integration_last_alert"], t.alerts),
+    ];
+
+    const overviewClassic = {
       title: t.overview,
       path: "overview",
       icon: "mdi:home-lightning-bolt",
-      cards: [
-        {
-          type: "vertical-stack",
-          cards: [
-            { type: "heading", heading: t.decision },
-            grid(tiles(["energy_manager_mode", "strategy_recommendation", "battery_reserve_state"])),
-            ...present(m, ["mode_reason"]).map((e) => ({
-              type: "entities",
-              entities: [e, ...present(m, ["strategy_reason"])],
-            })),
-          ],
-        },
-        {
-          type: "vertical-stack",
-          cards: [
-            { type: "heading", heading: t.now },
-            ...present(m, ["battery_soc"]).map((e) => ({
-              type: "gauge",
-              entity: e,
-              name: t.battery,
-              min: 0,
-              max: 100,
-              severity: { red: 0, yellow: 20, green: 50 },
-            })),
-            grid(
-              tiles([
-                "solar_production_kw",
-                "house_consumption_kw",
-                "battery_power_kw",
-                "battery_runtime_hhmm",
-                "battery_time_to_full_hhmm",
-              ])
-            ),
-          ],
-        },
-        {
-          type: "vertical-stack",
-          cards: [
-            { type: "heading", heading: t.today },
-            grid(
-              tiles([
-                "stats_solar_energy_today_kwh",
-                "stats_house_consumption_energy_today_kwh",
-                "stats_battery_discharge_energy_today_kwh",
-                "stats_wasting_consumer_energy_today_kwh",
-              ])
-            ),
-          ],
-        },
-        ...hist(
-          ["solar_production_kw", "house_consumption_kw", "battery_power_kw", "battery_soc"],
-          t.history
-        ),
-        ...present(m, ["integration_last_alert"]).map((e) => ({
-          type: "entities",
-          title: t.alerts,
-          entities: [e],
-        })),
-      ],
+      cards: [{ type: "vertical-stack", cards: overviewCards }],
     };
 
-    const forecast = {
-      title: t.forecast,
-      path: "forecast",
-      icon: "mdi:weather-sunny",
-      cards: [
-        grid(
-          tiles([
-            "forecast_current_power_kw",
-            "forecast_next_hour_kwh",
-            "forecast_remaining_kwh",
-            "forecast_tomorrow_kwh",
-            "stats_forecast_pv_full_day_kwh",
-            "stats_pv_forecast_shortfall_today_kwh",
-            "pv_remaining_today_safe_kwh",
-            "needed_energy_today_kwh",
-            "daily_margin_kwh",
-            "baseline_forecast_kw",
-          ])
-        ),
-        ...hist(["forecast_current_power_kw", "solar_production_kw"], t.history),
-      ],
-    };
+    const forecastCards = [
+      ...entitiesCard(t, m, [
+        "forecast_current_power_kw",
+        "forecast_next_hour_kwh",
+        "forecast_remaining_kwh",
+        "forecast_tomorrow_kwh",
+        "stats_forecast_pv_full_day_kwh",
+        "stats_pv_forecast_shortfall_today_kwh",
+        "pv_remaining_today_safe_kwh",
+        "needed_energy_today_kwh",
+        "daily_margin_kwh",
+        "baseline_forecast_kw",
+      ]),
+      ...hist(t, m, ["forecast_current_power_kw", "solar_production_kw"], t.history),
+    ];
 
     const consumerRows = (entry.consumers || []).map((c) => {
       const rows = [{ entity: c.switch }];
@@ -197,58 +301,74 @@ class EnergyManagerDashboardStrategy extends HTMLElement {
       if (c.cycle_switch) rows.push({ entity: c.cycle_switch, name: t.auto_control });
       return { type: "entities", entities: rows };
     });
-    const consumers = {
-      title: t.consumers,
-      path: "consumers",
-      icon: "mdi:power-plug",
-      cards: [
-        ...(consumerRows.length
-          ? consumerRows
-          : [{ type: "markdown", content: t.no_consumers }]),
-        grid(
-          tiles([
-            "consumer_total_actual_power",
-            "consumer_learned_power_kw",
-            "recommended_to_turn_off",
-          ])
-        ),
+
+    const consumersCards = [
+      ...(consumerRows.length ? consumerRows : [{ type: "markdown", content: t.no_consumers }]),
+      ...entitiesCard(t, m, [
+        "consumer_total_actual_power",
+        "consumer_learned_power_kw",
+        "recommended_to_turn_off",
+      ]),
+    ];
+
+    const controlsCards = [
+      ...entitiesCard(
+        t,
+        m,
+        [
+          "manual_mode_override",
+          "manual_mode",
+          "manual_strategy_override",
+          "manual_strategy",
+        ],
+        t.overrides
+      ),
+      ...entitiesCard(
+        t,
+        m,
+        [
+          "battery_power_state",
+          "battery_power_limits",
+          "hours_until_eod",
+          "hours_until_sunrise",
+          "hours_until_first_pv",
+          "night_bridge_relaxed",
+        ],
+        t.diagnostics
+      ),
+    ];
+
+    // Prefer a single-column vertical stack (works everywhere; avoids side-by-side clutter).
+    return {
+      title: entry.title || t.title,
+      views: [
+        overviewClassic,
+        {
+          title: t.forecast,
+          path: "forecast",
+          icon: "mdi:weather-sunny",
+          cards: [{ type: "vertical-stack", cards: forecastCards }],
+        },
+        {
+          title: t.consumers,
+          path: "consumers",
+          icon: "mdi:power-plug",
+          cards: [{ type: "vertical-stack", cards: consumersCards }],
+        },
+        {
+          title: t.controls,
+          path: "controls",
+          icon: "mdi:tune",
+          cards: [{ type: "vertical-stack", cards: controlsCards }],
+        },
       ],
     };
-
-    const controlRows = present(m, [
-      "manual_mode_override",
-      "manual_mode",
-      "manual_strategy_override",
-      "manual_strategy",
-    ]);
-    const diag = present(m, [
-      "battery_power_state",
-      "battery_power_limits",
-      "hours_until_eod",
-      "hours_until_sunrise",
-      "hours_until_first_pv",
-      "night_bridge_relaxed",
-    ]);
-    const controls = {
-      title: t.controls,
-      path: "controls",
-      icon: "mdi:tune",
-      cards: [
-        ...(controlRows.length
-          ? [{ type: "entities", title: t.overrides, entities: controlRows }]
-          : []),
-        ...(diag.length ? [{ type: "entities", title: t.diagnostics, entities: diag }] : []),
-      ],
-    };
-
-    return { title: entry.title || t.title, views: [overview, forecast, consumers, controls] };
   }
 }
 
 if (!customElements.get("ll-strategy-energy-manager")) {
   customElements.define("ll-strategy-energy-manager", EnergyManagerDashboardStrategy);
 }
-// Newer HA frontends look up "ll-strategy-dashboard-<name>".
 if (!customElements.get("ll-strategy-dashboard-energy-manager")) {
   customElements.define(
     "ll-strategy-dashboard-energy-manager",
