@@ -29,8 +29,17 @@ _LOGGER = logging.getLogger(__name__)
 WS_TYPE_DASHBOARD_MAP = f"{DOMAIN}/dashboard_map"
 _FRONTEND_DIR = Path(__file__).parent / "frontend"
 _STRATEGY_FILE = "energy-manager-dashboard.js"
-STRATEGY_URL = f"/{DOMAIN}_static/{_STRATEGY_FILE}"
 _FLAG = f"{DOMAIN}_dashboard_registered"
+
+
+def _manifest_version() -> str:
+    try:
+        data = json.loads(
+            (Path(__file__).parent / "manifest.json").read_text(encoding="utf-8")
+        )
+        return str(data.get("version") or "0")
+    except OSError:
+        return "0"
 
 
 def build_dashboard_map(hass: HomeAssistant) -> list[dict[str, Any]]:
@@ -46,7 +55,7 @@ def build_dashboard_map(hass: HomeAssistant) -> list[dict[str, Any]]:
         for ent in er.async_entries_for_config_entry(ent_reg, entry.entry_id):
             uid = ent.unique_id or ""
             if uid.startswith(prefix):
-                entities[uid[len(prefix):]] = ent.entity_id
+                entities[uid[len(prefix) :]] = ent.entity_id
         merged = {**entry.data, **(entry.options or {})}
         consumers = []
         for c in _normalize_consumers(merged.get(CONF_CONSUMERS)):
@@ -93,19 +102,18 @@ async def async_register_dashboard(hass: HomeAssistant) -> None:
         strategy_path = _FRONTEND_DIR / _STRATEGY_FILE
         if getattr(hass, "http", None) is None or not strategy_path.is_file():
             return
+        # Version in the URL path (not ?v=) so browsers/module loaders cannot keep a stale copy.
+        version = _manifest_version()
+        url_prefix = f"/{DOMAIN}_static/{version}"
         await hass.http.async_register_static_paths(
-            [
-                StaticPathConfig(
-                    f"/{DOMAIN}_static",
-                    str(_FRONTEND_DIR),
-                    False,
-                )
-            ]
+            [StaticPathConfig(url_prefix, str(_FRONTEND_DIR), False)]
         )
-        manifest = json.loads(
-            (Path(__file__).parent / "manifest.json").read_text(encoding="utf-8")
+        add_extra_js_url(hass, f"{url_prefix}/{_STRATEGY_FILE}")
+        _LOGGER.info(
+            "Energy Manager dashboard strategy registered at %s/%s",
+            url_prefix,
+            _STRATEGY_FILE,
         )
-        add_extra_js_url(hass, f"{STRATEGY_URL}?v={manifest.get('version', '0')}")
     except Exception:  # noqa: BLE001
         _LOGGER.warning(
             "Energy Manager: dashboard frontend registration failed", exc_info=True

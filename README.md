@@ -35,6 +35,12 @@ strategy:
 
 The dashboard only displays Energy Manager entities (no calculations in the browser), so it always matches the sensors. Entities are matched by their stable unique IDs, so renaming entities is safe.
 
+**Still seeing long truncated “Energy Manager …” names or a 3-column “Decision / Right now / Today” layout?** That is the old JS. Do this:
+
+1. Update via HACS to the latest release (needs a GitHub Release, not only `main`) and **restart Home Assistant**.
+2. Hard-refresh the browser (`Ctrl+F5`). At the bottom of Overview you should see `Energy Manager UI x.y.z`.
+3. Open **Raw configuration** for that dashboard: it must still be only the `strategy:` block above. If you used **Take control**, the layout is frozen YAML — delete the dashboard and create a new one with the strategy again.
+
 ## Services
 
 Registered for use in **Developer tools → Services** (schemas in [`custom_components/energy_manager/services.yaml`](custom_components/energy_manager/services.yaml)):

@@ -31,6 +31,12 @@ strategy:
 
 הדשבורד רק מציג ישויות של Energy Manager (ללא חישובים בדפדפן), והשפה (עברית/אנגלית) לפי שפת Home Assistant.
 
+**עדיין רואים שמות חתוכים "Energy Manager …" או פריסה ישנה ב-3 עמודות?** זה ה-JS הישן:
+
+1. עדכון ב-HACS לגרסה האחרונה (צריך GitHub Release) + **ריסטארט** ל-HA.
+2. רענון קשיח בדפדפן (`Ctrl+F5`). בתחתית סקירה אמור להופיע `Energy Manager UI x.y.z`.
+3. ב-Raw configuration חייב להישאר רק בלוק `strategy:`. אם לחצת **Take control** — מחקו את הדשבורד וצרו מחדש עם ה-strategy.
+
 ## שירותים
 
 ב-**Developer tools → Services** (תיאורי השדות ב-`services.yaml`):

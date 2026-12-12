@@ -10,6 +10,9 @@
  * Entity IDs resolved via websocket energy_manager/dashboard_map (unique_id).
  */
 
+/** Bump with manifest version so a loaded file can be verified in the UI. */
+const UI_VERSION = "1.19.8";
+
 const TXT = {
   en: {
     title: "Energy Manager",
@@ -270,6 +273,7 @@ class EnergyManagerDashboardStrategy extends HTMLElement {
         t.history
       ),
       ...entitiesCard(t, m, ["integration_last_alert"], t.alerts),
+      { type: "markdown", content: `_${t.title} UI ${UI_VERSION}_` },
     ];
 
     const overviewClassic = {
