@@ -11,7 +11,7 @@
  */
 
 /** Bump with manifest version so a loaded file can be verified in the UI. */
-const UI_VERSION = "1.19.8";
+const UI_VERSION = "1.19.9";
 
 const TXT = {
   en: {
@@ -229,59 +229,69 @@ class EnergyManagerDashboardStrategy extends HTMLElement {
     }
     const m = entry.entities || {};
 
-    const overviewCards = [
-      { type: "heading", heading: t.status },
-      ...entitiesCard(t, m, [
-        "energy_manager_mode",
-        "strategy_recommendation",
-        "battery_reserve_state",
-        "mode_reason",
-        "strategy_reason",
-      ]),
-      { type: "heading", heading: t.now },
-      ...presentPairs(m, ["battery_soc"]).map(({ entity }) => ({
-        type: "gauge",
-        entity,
-        name: t.battery,
-        min: 0,
-        max: 100,
-        severity: { red: 0, yellow: 20, green: 50 },
-      })),
-      ...tileGrid(
-        t,
-        m,
-        [
-          "solar_production_kw",
-          "house_consumption_kw",
-          "battery_power_kw",
-          "battery_runtime_hhmm",
-          "battery_time_to_full_hhmm",
-        ],
-        2
-      ),
-      { type: "heading", heading: t.today },
-      ...entitiesCard(t, m, [
-        "stats_solar_energy_today_kwh",
-        "stats_house_consumption_energy_today_kwh",
-        "stats_battery_discharge_energy_today_kwh",
-        "stats_wasting_consumer_energy_today_kwh",
-      ]),
-      ...hist(
-        t,
-        m,
-        ["solar_production_kw", "house_consumption_kw", "battery_power_kw", "battery_soc"],
-        t.history
-      ),
-      ...entitiesCard(t, m, ["integration_last_alert"], t.alerts),
-      { type: "markdown", content: `_${t.title} UI ${UI_VERSION}_` },
-    ];
-
-    const overviewClassic = {
-      title: t.overview,
-      path: "overview",
-      icon: "mdi:home-lightning-bolt",
-      cards: [{ type: "vertical-stack", cards: overviewCards }],
+    // Separate stacks so masonry/sections can use full desktop width (not one narrow column).
+    const statusStack = {
+      type: "vertical-stack",
+      cards: [
+        { type: "heading", heading: t.status },
+        ...entitiesCard(t, m, [
+          "energy_manager_mode",
+          "strategy_recommendation",
+          "battery_reserve_state",
+          "mode_reason",
+          "strategy_reason",
+        ]),
+        ...entitiesCard(t, m, ["integration_last_alert"], t.alerts),
+      ],
     };
+
+    const nowStack = {
+      type: "vertical-stack",
+      cards: [
+        { type: "heading", heading: t.now },
+        ...presentPairs(m, ["battery_soc"]).map(({ entity }) => ({
+          type: "gauge",
+          entity,
+          name: t.battery,
+          min: 0,
+          max: 100,
+          severity: { red: 0, yellow: 20, green: 50 },
+        })),
+        ...tileGrid(
+          t,
+          m,
+          [
+            "solar_production_kw",
+            "house_consumption_kw",
+            "battery_power_kw",
+            "battery_runtime_hhmm",
+            "battery_time_to_full_hhmm",
+          ],
+          2
+        ),
+      ],
+    };
+
+    const todayStack = {
+      type: "vertical-stack",
+      cards: [
+        { type: "heading", heading: t.today },
+        ...entitiesCard(t, m, [
+          "stats_solar_energy_today_kwh",
+          "stats_house_consumption_energy_today_kwh",
+          "stats_battery_discharge_energy_today_kwh",
+          "stats_wasting_consumer_energy_today_kwh",
+        ]),
+        { type: "markdown", content: `_${t.title} UI ${UI_VERSION}_` },
+      ],
+    };
+
+    const historyCards = hist(
+      t,
+      m,
+      ["solar_production_kw", "house_consumption_kw", "battery_power_kw", "battery_soc"],
+      t.history
+    );
 
     const forecastCards = [
       ...entitiesCard(t, m, [
@@ -306,64 +316,105 @@ class EnergyManagerDashboardStrategy extends HTMLElement {
       return { type: "entities", entities: rows };
     });
 
-    const consumersCards = [
-      ...(consumerRows.length ? consumerRows : [{ type: "markdown", content: t.no_consumers }]),
-      ...entitiesCard(t, m, [
-        "consumer_total_actual_power",
-        "consumer_learned_power_kw",
-        "recommended_to_turn_off",
-      ]),
-    ];
+    const consumerSummary = entitiesCard(t, m, [
+      "consumer_total_actual_power",
+      "consumer_learned_power_kw",
+      "recommended_to_turn_off",
+    ]);
+    const overrideCards = entitiesCard(
+      t,
+      m,
+      [
+        "manual_mode_override",
+        "manual_mode",
+        "manual_strategy_override",
+        "manual_strategy",
+      ],
+      t.overrides
+    );
+    const diagCards = entitiesCard(
+      t,
+      m,
+      [
+        "battery_power_state",
+        "battery_power_limits",
+        "hours_until_eod",
+        "hours_until_sunrise",
+        "hours_until_first_pv",
+        "night_bridge_relaxed",
+      ],
+      t.diagnostics
+    );
 
-    const controlsCards = [
-      ...entitiesCard(
-        t,
-        m,
-        [
-          "manual_mode_override",
-          "manual_mode",
-          "manual_strategy_override",
-          "manual_strategy",
-        ],
-        t.overrides
-      ),
-      ...entitiesCard(
-        t,
-        m,
-        [
-          "battery_power_state",
-          "battery_power_limits",
-          "hours_until_eod",
-          "hours_until_sunrise",
-          "hours_until_first_pv",
-          "night_bridge_relaxed",
-        ],
-        t.diagnostics
-      ),
-    ];
-
-    // Prefer a single-column vertical stack (works everywhere; avoids side-by-side clutter).
     return {
       title: entry.title || t.title,
       views: [
-        overviewClassic,
+        {
+          title: t.overview,
+          path: "overview",
+          icon: "mdi:home-lightning-bolt",
+          type: "sections",
+          max_columns: 3,
+          sections: [
+            { type: "grid", cards: [statusStack] },
+            { type: "grid", cards: [nowStack] },
+            { type: "grid", cards: [todayStack] },
+            {
+              type: "grid",
+              column_span: 3,
+              cards: historyCards.length
+                ? historyCards.map((c) => ({
+                    ...c,
+                    grid_options: { columns: "full" },
+                  }))
+                : [{ type: "markdown", content: " " }],
+            },
+          ],
+        },
         {
           title: t.forecast,
           path: "forecast",
           icon: "mdi:weather-sunny",
-          cards: [{ type: "vertical-stack", cards: forecastCards }],
+          type: "sections",
+          max_columns: 2,
+          sections: [
+            {
+              type: "grid",
+              cards: forecastCards.length
+                ? [forecastCards[0]]
+                : [{ type: "markdown", content: t.no_entry }],
+            },
+            ...(forecastCards.length > 1
+              ? [{ type: "grid", cards: forecastCards.slice(1) }]
+              : []),
+          ],
         },
         {
           title: t.consumers,
           path: "consumers",
           icon: "mdi:power-plug",
-          cards: [{ type: "vertical-stack", cards: consumersCards }],
+          type: "sections",
+          max_columns: 2,
+          sections: [
+            {
+              type: "grid",
+              cards: consumerRows.length
+                ? consumerRows
+                : [{ type: "markdown", content: t.no_consumers }],
+            },
+            ...(consumerSummary.length ? [{ type: "grid", cards: consumerSummary }] : []),
+          ],
         },
         {
           title: t.controls,
           path: "controls",
           icon: "mdi:tune",
-          cards: [{ type: "vertical-stack", cards: controlsCards }],
+          type: "sections",
+          max_columns: 2,
+          sections: [
+            ...(overrideCards.length ? [{ type: "grid", cards: overrideCards }] : []),
+            ...(diagCards.length ? [{ type: "grid", cards: diagCards }] : []),
+          ],
         },
       ],
     };
