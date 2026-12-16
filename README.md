@@ -20,7 +20,7 @@ Home Assistant custom integration for **solar home energy management**: battery 
 
 ## Dashboard
 
-Energy Manager ships a built-in Lovelace **dashboard strategy**: one ready-made screen (Overview, Forecast, Consumers, Controls) with no manual card setup. The JavaScript is served by the integration and loaded automatically; nothing to install separately.
+Energy Manager ships a built-in Lovelace **dashboard strategy**: Overview, Forecast, Graphs, Consumers, Controls — with no manual card setup. The JavaScript is served by the integration and loaded automatically; nothing to install separately.
 
 1. **Settings -> Dashboards -> Add dashboard** -> *New dashboard from scratch*, give it a name.
 2. Open it, **three dots -> Edit dashboard -> three dots -> Raw configuration editor**, and replace the content with:

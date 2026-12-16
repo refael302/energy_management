@@ -11,19 +11,23 @@
  */
 
 /** Bump with manifest version so a loaded file can be verified in the UI. */
-const UI_VERSION = "1.19.9";
+const UI_VERSION = "1.19.10";
 
 const TXT = {
   en: {
     title: "Energy Manager",
     overview: "Overview",
     forecast: "Forecast",
+    graphs: "Graphs",
     consumers: "Consumers",
     controls: "Controls",
     status: "Status",
     now: "Right now",
     today: "Today",
     history: "Last 24 hours",
+    graphPower: "Power (24h)",
+    graphBattery: "Battery SOC (24h)",
+    graphForecast: "Forecast vs solar (24h)",
     alerts: "Last alert",
     no_entry: "Energy Manager is not set up (or not loaded yet).",
     no_consumers: "No consumers configured.",
@@ -73,12 +77,16 @@ const TXT = {
     title: "מנהל אנרגיה",
     overview: "סקירה",
     forecast: "תחזית",
+    graphs: "גרפים",
     consumers: "צרכנים",
     controls: "שליטה",
     status: "מצב",
     now: "כרגע",
     today: "היום",
     history: "24 שעות אחרונות",
+    graphPower: "הספק (24 שעות)",
+    graphBattery: "טעינת סוללה (24 שעות)",
+    graphForecast: "תחזית מול סולארי (24 שעות)",
     alerts: "התראה אחרונה",
     no_entry: "Energy Manager לא מוגדר (או שעדיין לא נטען).",
     no_consumers: "לא הוגדרו צרכנים.",
@@ -286,27 +294,28 @@ class EnergyManagerDashboardStrategy extends HTMLElement {
       ],
     };
 
-    const historyCards = hist(
-      t,
-      m,
-      ["solar_production_kw", "house_consumption_kw", "battery_power_kw", "battery_soc"],
-      t.history
-    );
+    const forecastCards = entitiesCard(t, m, [
+      "forecast_current_power_kw",
+      "forecast_next_hour_kwh",
+      "forecast_remaining_kwh",
+      "forecast_tomorrow_kwh",
+      "stats_forecast_pv_full_day_kwh",
+      "stats_pv_forecast_shortfall_today_kwh",
+      "pv_remaining_today_safe_kwh",
+      "needed_energy_today_kwh",
+      "daily_margin_kwh",
+      "baseline_forecast_kw",
+    ]);
 
-    const forecastCards = [
-      ...entitiesCard(t, m, [
-        "forecast_current_power_kw",
-        "forecast_next_hour_kwh",
-        "forecast_remaining_kwh",
-        "forecast_tomorrow_kwh",
-        "stats_forecast_pv_full_day_kwh",
-        "stats_pv_forecast_shortfall_today_kwh",
-        "pv_remaining_today_safe_kwh",
-        "needed_energy_today_kwh",
-        "daily_margin_kwh",
-        "baseline_forecast_kw",
-      ]),
-      ...hist(t, m, ["forecast_current_power_kw", "solar_production_kw"], t.history),
+    const graphCards = [
+      ...hist(
+        t,
+        m,
+        ["solar_production_kw", "house_consumption_kw", "battery_power_kw"],
+        t.graphPower
+      ),
+      ...hist(t, m, ["battery_soc"], t.graphBattery),
+      ...hist(t, m, ["forecast_current_power_kw", "solar_production_kw"], t.graphForecast),
     ];
 
     const consumerRows = (entry.consumers || []).map((c) => {
@@ -359,16 +368,6 @@ class EnergyManagerDashboardStrategy extends HTMLElement {
             { type: "grid", cards: [statusStack] },
             { type: "grid", cards: [nowStack] },
             { type: "grid", cards: [todayStack] },
-            {
-              type: "grid",
-              column_span: 3,
-              cards: historyCards.length
-                ? historyCards.map((c) => ({
-                    ...c,
-                    grid_options: { columns: "full" },
-                  }))
-                : [{ type: "markdown", content: " " }],
-            },
           ],
         },
         {
@@ -381,12 +380,27 @@ class EnergyManagerDashboardStrategy extends HTMLElement {
             {
               type: "grid",
               cards: forecastCards.length
-                ? [forecastCards[0]]
+                ? forecastCards
                 : [{ type: "markdown", content: t.no_entry }],
             },
-            ...(forecastCards.length > 1
-              ? [{ type: "grid", cards: forecastCards.slice(1) }]
-              : []),
+          ],
+        },
+        {
+          title: t.graphs,
+          path: "graphs",
+          icon: "mdi:chart-line",
+          type: "sections",
+          max_columns: 1,
+          sections: [
+            {
+              type: "grid",
+              cards: graphCards.length
+                ? graphCards.map((c) => ({
+                    ...c,
+                    grid_options: { columns: "full" },
+                  }))
+                : [{ type: "markdown", content: t.no_entry }],
+            },
           ],
         },
         {
@@ -437,6 +451,6 @@ if (!window.customStrategies.some((s) => s && s.type === "energy-manager")) {
     type: "energy-manager",
     strategyType: "dashboard",
     name: "Energy Manager",
-    description: "Overview, forecast, consumers and controls for Energy Manager.",
+    description: "Overview, forecast, graphs, consumers and controls for Energy Manager.",
   });
 }
