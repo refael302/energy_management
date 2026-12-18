@@ -44,12 +44,11 @@ __all__ = [
     "ui_azimuth_to_pvlib",
 ]
 
-# Open-Meteo hourly radiation (shortwave / direct / diffuse / DNI) is the MEAN over the
-# PRECEDING hour: the value labelled 10:00 is the average for 09:00–10:00. Solar geometry
-# is therefore evaluated at the centre of that window (label − 30 min). Using the label
-# instant puts the sun 30 min "late", biasing POA for tilted/east-west strings and near
-# sunrise/sunset. (Changing this alters cached kW shape → forecast_cache fingerprint bumped.)
-OPEN_METEO_SOLPOS_OFFSET = timedelta(minutes=30)
+# Open-Meteo hourly radiation is the MEAN over the PRECEDING hour: the value labelled
+# 10:00 is the average for 09:00–10:00. Solar geometry is taken at the middle of the
+# sunlit part of that window (midday → label − 30 min). Sampling the label instant, or
+# zeroing the whole hour because the window starts before sunrise, shifts the curve.
+# (Changing this alters cached kW shape → forecast_cache fingerprint bumped.)
 
 
 @dataclass
@@ -59,6 +58,45 @@ class StringConfig:
     system_size_kw: float
     tilt: float
     azimuth: float
+
+
+def _solar_zenith(ts: datetime, lat: float, lon: float) -> float:
+    solpos = solarposition.get_solarposition(pd.Timestamp(ts), lat, lon)
+    return float(solpos["zenith"].iloc[0])
+
+
+def _sun_sample_time(interval_end: datetime, lat: float, lon: float) -> datetime | None:
+    """Instant that represents the sun over the hour ending at ``interval_end``.
+
+    ``None`` when the sun is down for the whole preceding hour.
+    """
+    interval_start = interval_end - timedelta(hours=1)
+    z_start = _solar_zenith(interval_start, lat, lon)
+    z_end = _solar_zenith(interval_end, lat, lon)
+    if z_start >= 90.0 and z_end >= 90.0:
+        return None
+    if z_start < 90.0 and z_end < 90.0:
+        return interval_start + timedelta(minutes=30)
+
+    lo = interval_start
+    hi = interval_end
+    if z_start >= 90.0:
+        for _ in range(12):
+            mid = lo + (hi - lo) / 2
+            if _solar_zenith(mid, lat, lon) >= 90.0:
+                lo = mid
+            else:
+                hi = mid
+        lit_start, lit_end = hi, interval_end
+    else:
+        for _ in range(12):
+            mid = lo + (hi - lo) / 2
+            if _solar_zenith(mid, lat, lon) >= 90.0:
+                hi = mid
+            else:
+                lo = mid
+        lit_start, lit_end = interval_start, lo
+    return lit_start + (lit_end - lit_start) / 2
 
 
 def _compute_poa_and_power_sync(
@@ -82,12 +120,17 @@ def _compute_poa_and_power_sync(
         if g is None or n is None or d is None:
             g, n, d = 0.0, 0.0, 0.0
         try:
-            # Sun position at the centre of the preceding-hour averaging window.
-            t_mid = pd.Timestamp(t - OPEN_METEO_SOLPOS_OFFSET)
-            solpos = solarposition.get_solarposition(t_mid, lat, lon)
+            sample = _sun_sample_time(t, lat, lon)
+            if sample is None:
+                for s in range(len(strings)):
+                    poa_per_string[s].append(0.0)
+                    power_per_string[s].append(0.0)
+                continue
+            sample_ts = pd.Timestamp(sample)
+            solpos = solarposition.get_solarposition(sample_ts, lat, lon)
             solar_zenith = float(solpos["zenith"].iloc[0])
             solar_azimuth = float(solpos["azimuth"].iloc[0])
-            dni_extra = float(irradiance.get_extra_radiation(t_mid))
+            dni_extra = float(irradiance.get_extra_radiation(sample_ts))
         except Exception as e:
             if not _logged_solpos_fail:
                 _LOGGER.warning(

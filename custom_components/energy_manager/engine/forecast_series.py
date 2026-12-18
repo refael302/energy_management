@@ -100,15 +100,18 @@ def build_forecast_from_power_series(
     def _local_date(t: datetime):
         return (t.astimezone(zone) if zone is not None else t).date()
 
-    # Slot i covers [times[i], times[i] + 1h). Clamp when now is outside the series.
+    # Open-Meteo hourly radiation is the mean over the hour ENDING at the label.
+    # Slot i therefore covers [times[i] - 1h, times[i]). Treating the label as the
+    # start of the slot shows each hour one hour late on the history graph.
     now_ts = now.timestamp()
+    slot_s = _SLOT.total_seconds()
     hour_index = 0
     for i in range(n):
-        if times[i].timestamp() <= now_ts:
+        if times[i].timestamp() - slot_s <= now_ts:
             hour_index = i
         else:
             break
-    in_series = times[0].timestamp() <= now_ts < times[-1].timestamp() + _SLOT.total_seconds()
+    in_series = times[0].timestamp() - slot_s <= now_ts < times[-1].timestamp()
 
     th_pv = NIGHT_BRIDGE_FORECAST_PV_THRESHOLD_KW
     first_pv_idx: int | None = None

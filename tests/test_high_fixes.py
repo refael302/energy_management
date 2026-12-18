@@ -114,9 +114,13 @@ def test_forecast_slices_by_local_date_not_index() -> None:
     assert fc is not None
     assert len(fc.forecast_today_full_hourly_kw) == 24
     assert all(t.startswith("2026-12-05") for t in fc.forecast_today_hourly_times_iso)
-    assert fc.forecast_current_hour_index == 10
-    # Today = day offset 1 → 2 kW for hours 10..15 remaining = 6 h × 2
-    assert fc.forecast_today_remaining_kwh == pytest.approx(12.0)
+    # 10:30 falls in the hour ending at 11:00 (Open-Meteo label is the interval end).
+    assert fc.forecast_current_hour_index == 11
+    assert fc.forecast_today_hourly_times_iso[fc.forecast_current_hour_index].startswith(
+        "2026-12-05T11:00"
+    )
+    # Today = day offset 1 → 2 kW for labels 11..15 remaining = 5 h × 2
+    assert fc.forecast_today_remaining_kwh == pytest.approx(10.0)
     # Tomorrow = offset 2 → 3 kW × 8 h
     assert fc.forecast_tomorrow_kwh == pytest.approx(24.0)
     assert fc.forecast_next_hour_kwh == pytest.approx(2.0)
@@ -141,7 +145,8 @@ def test_forecast_rebuild_moves_with_clock() -> None:
     assert fc3 is not None
     assert fc3.forecast_today_remaining_kwh == pytest.approx(16.0)
     assert fc3.forecast_tomorrow_kwh == 0.0
-    assert fc3.hours_until_first_pv == 1.0
+    # 07:00 is already inside the hour that ends at 08:00, which has PV.
+    assert fc3.hours_until_first_pv == 0.0
 
 
 def test_parse_series_times_naive_uses_zone() -> None:
