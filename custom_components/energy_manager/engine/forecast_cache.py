@@ -20,7 +20,8 @@ FORECAST_DISK_CACHE_VERSION = 2
 # Fingerprint also invalidates when geometry/PR/convention changes within the same Store version.
 # solpos_sunlit_mid_v3: sun at the middle of the sunlit part of the preceding hour,
 # and the slot is shown on that hour (not on the end label).
-_FORECAST_AZIMUTH_CONVENTION = "ui_south_zero_v1+solpos_sunlit_mid_v3"
+# poa_dni_ghi_v4: pvlib POA uses DNI then GHI (named args), not the swapped order.
+_FORECAST_AZIMUTH_CONVENTION = "ui_south_zero_v1+solpos_sunlit_mid_v3+poa_dni_ghi_v4"
 
 
 def forecast_config_fingerprint(config: dict[str, Any]) -> str:
