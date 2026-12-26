@@ -32,6 +32,7 @@ from .forecast_series import (
     parse_series_times,
 )
 from .pv_azimuth import ui_azimuth_to_pvlib
+from .pv_poa import poa_global_wm2
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -150,21 +151,16 @@ def _compute_poa_and_power_sync(
             continue
         for s, cfg in enumerate(strings):
             try:
-                poa = irradiance.get_total_irradiance(
-                    cfg.tilt,
-                    cfg.azimuth,
-                    solar_zenith,
-                    solar_azimuth,
-                    g,
-                    n,
-                    d,
+                poa_global = poa_global_wm2(
+                    tilt=cfg.tilt,
+                    azimuth=cfg.azimuth,
+                    solar_zenith=solar_zenith,
+                    solar_azimuth=solar_azimuth,
+                    ghi=g,
+                    dni=n,
+                    dhi=d,
                     dni_extra=dni_extra,
-                    model="haydavies",
                 )
-                val = poa["poa_global"]
-                poa_global = float(val.iloc[0]) if hasattr(val, "iloc") else float(val)
-                if poa_global < 0:
-                    poa_global = 0.0
             except Exception as e:
                 if not _logged_poa_fail:
                     _LOGGER.warning(

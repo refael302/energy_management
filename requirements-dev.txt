@@ -1,2 +1,4 @@
 # Local development and CI (Home Assistant installs runtime deps from manifest.json).
 pytest>=7.4.0
+pvlib>=0.10.0
+pandas>=1.3.0

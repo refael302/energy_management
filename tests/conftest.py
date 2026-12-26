@@ -67,6 +67,7 @@ def _ensure_energy_manager_pkg() -> None:
         eng_root / "policy" / "mode_dwell.py",
     )
     load_file("energy_manager.engine.forecast_series", eng_root / "forecast_series.py")
+    load_file("energy_manager.engine.pv_poa", eng_root / "pv_poa.py")
     load_file("energy_manager.engine.battery_peak_math", eng_root / "battery_peak_math.py")
     load_file(
         "energy_manager.engine.learn_fingerprints", eng_root / "learn_fingerprints.py"
