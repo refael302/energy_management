@@ -33,6 +33,8 @@ strategy:
 
 3. Save. Hebrew and English UI follow your Home Assistant language. If the dashboard does not appear after the first install, restart Home Assistant and hard-refresh the browser.
 
+The **Forecast vs solar** chart on the Graphs tab shows the full hourly forecast for today and tomorrow, with today's actual solar production drawn over it up to the current time. Use the toggle to switch between today only and today + tomorrow.
+
 The dashboard only displays Energy Manager entities (no calculations in the browser), so it always matches the sensors. Entities are matched by their stable unique IDs, so renaming entities is safe.
 
 **Still seeing long truncated “Energy Manager …” names or a 3-column “Decision / Right now / Today” layout?** That is the old JS. Do this:
