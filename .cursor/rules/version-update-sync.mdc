@@ -1,11 +1,13 @@
 ---
-description: קומיט, דחיפה ו-GitHub Release אחרי כל עדכון גרסה
+description: קומיט ודחיפה אחרי כל עדכון גרסה; GitHub Release נוצר אוטומטית ב-main
 alwaysApply: true
 ---
 
 # סנכרון גרסה ל-GitHub + Release ל-HACS
 
-בכל עדכון גרסה של האינטגרציה — בצע קומיט, דחיפה, ו־**GitHub Release מפורסם** מיד בסיום, ללא צורך לבקש אישור נפרד.
+בכל עדכון גרסה של האינטגרציה — בצע קומיט ודחיפה מיד בסיום, ללא צורך לבקש אישור נפרד.
+
+ה־**GitHub Release נוצר אוטומטית** על ידי `.github/workflows/release.yml` ברגע שגרסה חדשה ב-`manifest.json` מגיעה ל-`main` (בדחיפה ישירה או במיזוג PR). ה-workflow מריץ את הבדיקות ומפרסם Release עם התג `vX.Y.Z`. אל תיצור Release ידנית.
 
 בלי Release מפורסם HACS מציג commit hashes במקום מספר גרסה. Tag בלבד **לא** מספיק — חייב להיות Published Release.
 
@@ -27,18 +29,8 @@ alwaysApply: true
 2. הרץ `git status` ו-`git diff` — וודא שרק קבצים רלוונטיים השתנו
 3. צור קומיט עם הודעה שמציינת את הגרסה החדשה
 4. דחף ל-remote: `git push` (או `git push -u origin HEAD` אם אין upstream)
-5. צור GitHub Release מפורסם (לא draft, לא pre-release):
-
-```powershell
-gh release create "vX.Y.Z" --title "Energy Manager vX.Y.Z" --notes "Release vX.Y.Z" --target main --latest
-```
-
-   - אחרי `git push` ל-`main` — השתמש ב-`--target main` (לא short SHA; ב-Windows זה עלול להיכשל)
-   - הוסף `--latest` כדי שזו תהיה הגרסה האחרונה ב-GitHub/HACS
-   - אפשר להרחיב את `--notes` בסיכום קצר (או `--notes-file` ב-PowerShell)
-   - אם התג כבר קיים: אל תדרוס בכוח; עדכן/תקן לפי הצורך או דווח
-
-6. אשר: `git status` up to date, ו-`gh release view vX.Y.Z` מצליח
+5. אשר: `git status` up to date
+6. אם השינוי כבר ב-`main` — ודא שה-workflow `Release` הסתיים בהצלחה ו-`gh release view vX.Y.Z` מצליח. אם השינוי נמצא ב-PR — ה-Release ייווצר אחרי המיזוג ל-`main`.
 
 ## סגנון הודעת קומיט
 

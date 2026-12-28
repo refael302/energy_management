@@ -62,7 +62,7 @@ Registered for use in **Developer tools → Services** (schemas in [`custom_comp
 3. Install **Energy Manager** and restart Home Assistant.
 4. Add the integration via **Settings** → **Devices & services** → **Add integration** → **Energy Manager**.
 
-Updates are published as **GitHub Releases** (tag `vX.Y.Z`, matching `manifest.json`). HACS shows those version numbers; without releases it falls back to commit hashes.
+Updates are published automatically as **GitHub Releases** (tag `vX.Y.Z`, matching `manifest.json`) whenever a new version lands on `main`. HACS shows those version numbers; without releases it falls back to commit hashes.
 
 ## Configuration
 
