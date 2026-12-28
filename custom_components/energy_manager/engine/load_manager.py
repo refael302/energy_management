@@ -33,6 +33,7 @@ from ..const import (
     CONSUMER_MIN_OFF_MINUTES,
     CONSUMER_MIN_ON_MINUTES,
     CONSUMER_MIN_ON_UNLEARNED_MINUTES,
+    CONSUMER_SKIP_LOG_INTERVAL_SEC,
     CONSUMER_UNLEARNED_ASSUMED_KW,
     DISCHARGE_SHED_COOLDOWN_SEC,
     SYSTEM_MODE_EMERGENCY_SAVING,
@@ -41,7 +42,11 @@ from ..const import (
 )
 from ..decision_context import DecisionContext
 from ..integration_log import async_log_event
-from .consumer_budget import fits_discharge_ceiling_after_extra
+from .consumer_budget import (
+    committed_learned_kw,
+    fits_discharge_ceiling_after_extra,
+    learned_on_load_kw,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -104,13 +109,18 @@ class WastingContext:
     discharge_headroom_kw: float
     marginal_battery_per_kw: float
     # Snapshot for projected discharge gating (unlearned turn-on path).
+    # solar_production_kw is the available PV (forecast during full-battery clip).
     solar_production_kw: float = 0.0
     house_consumption_kw: float = 0.0
     battery_discharge_kw: float = 0.0
     max_battery_discharge_kw: float = 0.0
     currently_on: frozenset[str] = frozenset()
-    # Effective (hysteresis-locked) wasting budget kW; None = unknown (no budget gate).
+    # Effective (hysteresis-locked) total wasting budget kW, covering on and off learned
+    # consumers; None = unknown (no budget gate).
     effective_budget_kw: float | None = None
+    # Diagnostics: why learned consumers were left out of learned_target.
+    skip_reasons: dict[str, str] = field(default_factory=dict)
+    budget_limit: str = ""
 
 
 # Persisted LoadManager state (HA Store payload layout version).
@@ -185,6 +195,8 @@ class LoadManager:
         # Wasting session guard: consumers manually turned off while in wasting are
         # blocked from auto turn-on until the next wasting entry.
         self._wasting_manual_off_blocked: set[str] = set()
+        # Last time a stalled turn-on cycle was logged; None → log on the next stall.
+        self._last_skip_log_utc: datetime | None = None
 
     async def _log_action(
         self,
@@ -439,6 +451,7 @@ class LoadManager:
         if system_mode != SYSTEM_MODE_WASTING:
             self._wasting_turn_on_cursor = 0
             self._wasting_manual_off_blocked.clear()
+            self._last_skip_log_utc = None
         if system_mode != SYSTEM_MODE_EMERGENCY_SAVING:
             self._last_emergency_saving_bulk_utc = None
         consumers = self._consumer_entity_ids(self.consumer_entity_ids)
@@ -684,14 +697,31 @@ class LoadManager:
         if record_emergency_bulk_time:
             self._last_emergency_saving_bulk_utc = datetime.now(timezone.utc)
 
+    @staticmethod
+    def _remaining_budget_kw(ctx: WastingContext) -> float | None:
+        """Total budget left after the learned consumers that already claim it."""
+        if ctx.effective_budget_kw is None:
+            return None
+        return float(ctx.effective_budget_kw) - committed_learned_kw(
+            ctx.consumers_ordered, ctx.learned_kw, ctx.learned_target, ctx.currently_on
+        )
+
     def _wasting_turn_on_reason_code(
         self, entity_id: str, ctx: WastingContext, learned_kw: dict[str, float]
     ) -> str | None:
         """Return log reason for a wasting turn-on, or None if this entity must not be turned on."""
+        if self._wasting_turn_on_block_reason(entity_id, ctx, learned_kw) is not None:
+            return None
+        return "wasting_target" if entity_id in learned_kw else "wasting_learn_path"
+
+    def _wasting_turn_on_block_reason(
+        self, entity_id: str, ctx: WastingContext, learned_kw: dict[str, float]
+    ) -> str | None:
+        """Why budget/discharge rules keep this entity off, or None if it may turn on."""
         if entity_id in learned_kw:
             if entity_id in ctx.learned_target:
-                return "wasting_target"
-            return None
+                return None
+            return ctx.skip_reasons.get(entity_id, "not_in_target")
         # Unlearned: project assumed load on top of learned targets not yet on.
         pending = sum(
             float(learned_kw[e])
@@ -700,10 +730,9 @@ class LoadManager:
         )
         # Must also fit the wasting budget (not only the discharge ceiling): with budget ≈ 0
         # (e.g. negative daily margin / no surplus) never probe an unknown load.
-        if ctx.effective_budget_kw is not None:
-            remaining = float(ctx.effective_budget_kw) - pending
-            if remaining + 1e-6 < CONSUMER_UNLEARNED_ASSUMED_KW:
-                return None
+        remaining = self._remaining_budget_kw(ctx)
+        if remaining is not None and remaining + 1e-6 < CONSUMER_UNLEARNED_ASSUMED_KW:
+            return "unlearned_over_budget"
         if ctx.max_battery_discharge_kw > 0:
             if not fits_discharge_ceiling_after_extra(
                 solar_production_kw=ctx.solar_production_kw,
@@ -712,12 +741,12 @@ class LoadManager:
                 max_battery_discharge_kw=ctx.max_battery_discharge_kw,
                 extra_load_kw=pending + CONSUMER_UNLEARNED_ASSUMED_KW,
             ):
-                return None
+                return "unlearned_discharge_ceiling"
         else:
             m = max(0.0, min(1.0, ctx.marginal_battery_per_kw))
             if m >= 0.99 and ctx.discharge_headroom_kw < CONSUMER_UNLEARNED_ASSUMED_KW:
-                return None
-        return "wasting_learn_path"
+                return "unlearned_discharge_ceiling"
+        return None
 
     @staticmethod
     def _unlearned_over_budget(ctx: WastingContext) -> bool:
@@ -737,9 +766,56 @@ class LoadManager:
             return True
         if ctx.effective_budget_kw is None:
             return False
+        spare = float(ctx.effective_budget_kw) - learned_on_load_kw(
+            ctx.consumers_ordered, ctx.learned_kw, ctx.currently_on
+        )
         return (
-            float(ctx.effective_budget_kw) <= _BUDGET_ZERO_KW
+            spare <= _BUDGET_ZERO_KW
             and float(ctx.battery_discharge_kw) > _UNLEARNED_SHED_DISCHARGE_KW
+        )
+
+    async def _log_turn_on_stall(
+        self,
+        ctx: WastingContext,
+        skipped: list[tuple[str, str]],
+        decision_context: DecisionContext | None,
+    ) -> None:
+        """Write why the turn-on cycle stopped to the ops log (throttled, file only)."""
+        if not skipped or decision_context is None or not self._integration_entry_id:
+            return
+        now = datetime.now(timezone.utc)
+        last = self._last_skip_log_utc
+        if last is not None and (now - last).total_seconds() < CONSUMER_SKIP_LOG_INTERVAL_SEC:
+            return
+        self._last_skip_log_utc = now
+        eid, reason = skipped[0]
+        need = float(ctx.learned_kw.get(eid, CONSUMER_UNLEARNED_ASSUMED_KW))
+        remaining = self._remaining_budget_kw(ctx)
+        left = "n/a" if remaining is None else f"{round(remaining, 2):g}"
+        more = f" (+{len(skipped) - 1} more)" if len(skipped) > 1 else ""
+        context = decision_context.merge_action_context(reason_code=reason, entity_id=eid)
+        context.update(
+            {
+                "consumer_kw": f"{round(need, 2):g}",
+                "remaining_budget_kw": left,
+                "budget_limit": ctx.budget_limit or "n/a",
+                "available_solar_kw": f"{round(ctx.solar_production_kw, 2):g}",
+            }
+        )
+        # Keep the diagnostic fields ahead of the long decision reasons so they survive
+        # the context length limit.
+        for key in ("mode_reason", "strategy_reason", "evening_margin_kwh"):
+            context.pop(key, None)
+        await async_log_event(
+            self.hass,
+            self._integration_entry_id,
+            "INFO",
+            "ACTION",
+            "consumer_turn_on_skipped",
+            f"Skip {eid} | {reason} | need={round(need, 2):g}kW left={left}kW"
+            f" limit={ctx.budget_limit or 'n/a'}{more}",
+            context,
+            integration_alerts=False,
         )
 
     async def _apply_wasting_budget(
@@ -814,33 +890,47 @@ class LoadManager:
                 )
             return
 
+        n = len(ordered)
         if suppress_turn_ons:
+            waiting = [
+                (eid, "discharge_max")
+                for eid in ordered
+                if eid not in disabled and not is_on(eid)
+            ]
+            await self._log_turn_on_stall(ctx, waiting, decision_context)
             return
 
-        n = len(ordered)
         if n == 0:
             return
         start = self._wasting_turn_on_cursor % n
         acted = False
         delay_blocked = False
+        skipped: list[tuple[str, str]] = []
         for k in range(n):
             idx = (start + k) % n
             eid = ordered[idx]
             if eid in disabled:
                 continue
-            reason_code = self._wasting_turn_on_reason_code(eid, ctx, learned_kw)
-            if reason_code is None:
-                continue
-            if eid in self._wasting_manual_off_blocked:
-                continue
             on_off = self._consumer_on_or_off(eid)
             if on_off == "on":
+                continue
+            if eid in self._wasting_manual_off_blocked:
+                skipped.append((eid, "manual_off"))
+                continue
+            if self._is_under_turn_on_cooldown(eid, now_utc=now_utc):
+                skipped.append((eid, "cooldown"))
+                continue
+            reason_code = self._wasting_turn_on_reason_code(eid, ctx, learned_kw)
+            if reason_code is None:
+                block = self._wasting_turn_on_block_reason(eid, ctx, learned_kw)
+                if on_off != "off":
+                    block = "unavailable"
+                skipped.append((eid, block or "not_in_target"))
                 continue
             if on_off != "off":
                 self._debug_skip_consumer_not_on_off(eid)
                 self._wasting_turn_on_cursor = (idx + 1) % n
-                continue
-            if self._is_under_turn_on_cooldown(eid, now_utc=now_utc):
+                skipped.append((eid, "unavailable"))
                 continue
             if not self._can_turn_on_after_delay(eid, learned_kw):
                 delay_blocked = True
@@ -883,6 +973,7 @@ class LoadManager:
             self._last_turn_on_time = datetime.now(timezone.utc)
             self._last_turn_on_delay_sec = self._delay_seconds_for_entity(eid, learned_kw)
             self._wasting_turn_on_cursor = (idx + 1) % n
+            self._last_skip_log_utc = None
             acted = True
             _LOGGER.debug("Wasting budget: turned on %s (%s)", eid, reason_code)
             if decision_context is not None:
@@ -903,6 +994,9 @@ class LoadManager:
         # cursor drifts every tick during the delay window and skips eligible consumers.
         if not acted and not delay_blocked:
             self._wasting_turn_on_cursor = (start + 1) % n
+            order_i = {e: i for i, e in enumerate(ordered)}
+            skipped.sort(key=lambda item: order_i.get(item[0], n))
+            await self._log_turn_on_stall(ctx, skipped, decision_context)
 
     def _remember_manual_offs_in_wasting_session(self) -> None:
         """

@@ -11,7 +11,7 @@
  */
 
 /** Bump with manifest version so a loaded file can be verified in the UI. */
-const UI_VERSION = "1.19.13";
+const UI_VERSION = "1.19.14";
 
 const TXT = {
   en: {
