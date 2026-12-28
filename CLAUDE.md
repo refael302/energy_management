@@ -15,7 +15,7 @@ pytest tests/test_consumer_budget.py            # one file
 pytest tests/test_policy_arbiter.py -k name     # one test
 ```
 
-CI (`.github/workflows/tests.yml`) runs pytest on Python 3.12 and 3.13. There is no linter config. `push_to_github.bat` / `pull_from_github.bat` are helper scripts.
+CI (`.github/workflows/tests.yml`) runs pytest on Python 3.12 and 3.13. `.github/workflows/release.yml` publishes a GitHub Release `vX.Y.Z` automatically when a new `manifest.json` version lands on `main`. There is no linter config. `push_to_github.bat` / `pull_from_github.bat` are helper scripts.
 
 ## Architecture
 
