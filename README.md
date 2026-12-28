@@ -16,7 +16,7 @@ Home Assistant custom integration for **solar home energy management**: battery 
 - **Load manager** — Turns consumers (switches / `input_boolean`) on in **wasting** mode with a configurable delay; turns them off gradually when returning to **normal**; optional lights / devices for super-saving; discharge-over-limit can turn off one consumer.
 - **Select entities** — When **Manual Mode Override** or **Manual Strategy Override** is enabled, use the matching **Select** entities to choose mode or strategy (see config flow).
 - **Optional Telegram** — Config flow menu **Telegram**: forward ops-log style events to chats, optional command polling (bot token and chat IDs in options).
-- **Diagnostics & logging** — Optional **text operation log** under your HA config directory (`energy_manager_logs/`); an in-memory **integration alerts** ring drives a **last alert** sensor. Services can clear alerts or reset learned consumer power (see below).
+- **Diagnostics & logging** — Optional **text operation log** under your HA config directory (`energy_manager_logs/`); an in-memory **integration alerts** ring drives a **last alert** sensor. When the wasting turn-on cycle stops with consumers still off, the log file records `consumer_turn_on_skipped` with the reason (at most every 15 minutes). Services can clear alerts or reset learned consumer power (see below).
 
 ## Dashboard
 

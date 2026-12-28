@@ -105,8 +105,10 @@ from .engine import DecisionEngine, EnergyModel, ForecastEngine, LoadManager
 from .engine.battery_horizon import compute_battery_edge_horizons
 from .engine.consumer_budget import (
     apply_hysteresis,
+    binding_budget_limit,
     compose_raw_budget_kw,
     compute_raw_budget_kw,
+    learned_on_load_kw,
     marginal_battery_load_fraction,
     select_learned_consumers,
     trim_learned_consumers_for_very_low_horizon,
@@ -934,13 +936,27 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._locked_consumer_budget_kw = None
 
             if decision.system_mode == SYSTEM_MODE_WASTING:
-                marginal = marginal_battery_load_fraction(
-                    self.model.solar_production_kw,
-                    self.model.house_consumption_kw,
-                )
+                learned_map = self.consumer_learner.get_learned_kw()
+                # Auto-control off → exclude from target, turn-ons, and wasting turn-offs.
+                consumer_list = cycle_active_consumer_ids
+                currently_on = {
+                    eid
+                    for eid in consumer_list
+                    if (st := self.hass.states.get(eid)) is not None and st.state == "on"
+                }
                 discharge_kw = max(0.0, self.model.battery_power_kw)
                 hyst_ratio = float(DEFAULT_CONSUMER_BUDGET_HYSTERESIS_RATIO)
-                budget_ceilings = compute_raw_budget_kw(self.model, inverter_size_kw)
+                budget_ceilings = compute_raw_budget_kw(
+                    self.model,
+                    inverter_size_kw,
+                    on_learned_kw=learned_on_load_kw(
+                        consumer_list, learned_map, currently_on
+                    ),
+                )
+                # Available PV (forecast during full-battery clip) for every projection.
+                solar_kw = float(budget_ceilings.available_solar_kw)
+                house_kw = float(self.model.house_consumption_kw)
+                marginal = marginal_battery_load_fraction(solar_kw, house_kw)
                 raw_budget_kw = compose_raw_budget_kw(
                     budget_ceilings,
                     marginal_battery_per_kw=marginal,
@@ -953,21 +969,12 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
                 if budget_updated:
                     self._locked_consumer_budget_kw = effective_budget_kw
-                learned_map = self.consumer_learner.get_learned_kw()
-                # Auto-control off → exclude from target, turn-ons, and wasting turn-offs.
-                consumer_list = cycle_active_consumer_ids
-                currently_on = {
-                    eid
-                    for eid in consumer_list
-                    if (st := self.hass.states.get(eid)) is not None and st.state == "on"
-                }
                 # Off consumers under turn-on cooldown (e.g. turn_on no effect) must not
                 # reserve learned_target budget while they cannot start.
                 exclude_from_target = set(
                     self.load_manager.turn_on_blocked_off_ids()
                 )
-                solar_kw = float(self.model.solar_production_kw)
-                house_kw = float(self.model.house_consumption_kw)
+                skip_reasons: dict[str, str] = {}
                 max_dis_kw = float(self.model.max_battery_discharge_kw)
                 learned_target = select_learned_consumers(
                     consumer_list,
@@ -981,7 +988,9 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     max_battery_discharge_kw=max_dis_kw,
                     currently_on=currently_on,
                     exclude_ids=exclude_from_target,
+                    skip_reasons=skip_reasons,
                 )
+                before_trim = set(learned_target)
                 pv_guard: list[float] = []
                 time_guard: list[str] = []
                 if forecast_available:
@@ -1016,6 +1025,8 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     house_consumption_kw=house_kw,
                     currently_on=currently_on,
                 )
+                for eid in before_trim - learned_target:
+                    skip_reasons[eid] = "battery_horizon"
                 wasting_context = WastingContext(
                     consumers_ordered=consumer_list,
                     learned_kw=dict(learned_map),
@@ -1028,6 +1039,12 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     max_battery_discharge_kw=max_dis_kw,
                     currently_on=frozenset(currently_on),
                     effective_budget_kw=float(effective_budget_kw),
+                    skip_reasons=skip_reasons,
+                    budget_limit=binding_budget_limit(
+                        budget_ceilings,
+                        marginal_battery_per_kw=marginal,
+                        battery_discharging_kw=discharge_kw,
+                    ),
                 )
 
             m_dis_ceiling = max(
@@ -1574,6 +1591,8 @@ class EnergyManagerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "solar_absorption_blocked": bool(
                         budget_ceilings.solar_absorption_blocked
                     ),
+                    "available_solar_kw": round(budget_ceilings.available_solar_kw, 3),
+                    "on_learned_kw": budget_ceilings.on_learned_kw,
                 }
                 if budget_ceilings is not None
                 else None,

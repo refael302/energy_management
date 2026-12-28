@@ -46,6 +46,8 @@ CONSUMER_MIN_ON_MINUTES = 20
 CONSUMER_MIN_ON_UNLEARNED_MINUTES = 20
 # Assumed kW for an unlearned consumer when checking discharge headroom before learn-path turn-on.
 CONSUMER_UNLEARNED_ASSUMED_KW = 2.0
+# While wasting has off consumers but turns none on, log the skip reason at most this often.
+CONSUMER_SKIP_LOG_INTERVAL_SEC = 900
 # Hysteresis: only adopt new raw budget if relative change >= this ratio vs last locked budget
 # (fixed in code; not exposed in config UI)
 DEFAULT_CONSUMER_BUDGET_HYSTERESIS_RATIO = 0.15

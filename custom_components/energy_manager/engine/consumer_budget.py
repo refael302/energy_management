@@ -19,6 +19,11 @@ Full-battery clip (curtailable inverters; measured PV often ≈ house + inverter
           (0.9 × PV) within ±10% of (house + 0.3 kW inverter self-consumption);
   stage2: forecast kW for this hour ≥ measured PV → clipping confirmed;
   budget headroom ≈ forecast_hour_kw − house_kw.
+
+Budget basis: the composed budget is the *total* kW allowed for learned consumers,
+including those already on. Ceilings measured after the current house load (instant
+surplus, discharge headroom) get the learned kW of on consumers added back, because
+select_learned_consumers charges those consumers against the budget again.
 """
 
 from __future__ import annotations
@@ -69,6 +74,11 @@ class ConsumerBudgetCeilings:
     discharge_kw: float
     # True when PV cannot be absorbed by the battery (full SOC or charge-current ceiling).
     solar_absorption_blocked: bool = False
+    # PV kW available to consumers: forecast for this hour during full-battery clip,
+    # otherwise measured production. Shared by the budget and the discharge projections.
+    available_solar_kw: float = 0.0
+    # Learned kW of currently-on consumers added back into instant_kw / discharge_kw.
+    on_learned_kw: float = 0.0
 
 
 def _charge_kw(battery_power_kw: float) -> float:
@@ -221,6 +231,25 @@ def full_battery_clip_headroom_kw(
     return max(0.0, float(forecast_current_hour_kw) - max(0.0, float(house_consumption_kw)))
 
 
+def _instant_surplus_parts(
+    solar_production_kw: float,
+    house_consumption_kw: float,
+    battery_power_kw: float,
+    inverter_size_kw: float,
+    max_battery_charge_kw: float = 0.0,
+) -> tuple[float, float]:
+    """Return (signed PV balance after house and charge, inverter headroom while clipping)."""
+    charge_kw = _charge_kw(battery_power_kw)
+    balance = solar_production_kw - house_consumption_kw - charge_kw
+    if inverter_size_kw and inverter_size_kw > 0:
+        if (
+            solar_production_kw > _MIN_SOLAR_FOR_INVERTER_HEADROOM_KW
+            and charging_at_max_rate(battery_power_kw, max_battery_charge_kw)
+        ):
+            return balance, max(0.0, inverter_size_kw - solar_production_kw)
+    return balance, 0.0
+
+
 def compute_instant_surplus_kw(
     solar_production_kw: float,
     house_consumption_kw: float,
@@ -238,16 +267,14 @@ def compute_instant_surplus_kw(
     producing and the battery is charging at ~its max rate (production likely clipped);
     never at night / low sun / while the battery still has charge headroom.
     """
-    charge_kw = _charge_kw(battery_power_kw)
-    balance = solar_production_kw - house_consumption_kw - charge_kw
-    a = max(0.0, balance)
-    if inverter_size_kw and inverter_size_kw > 0:
-        if (
-            solar_production_kw > _MIN_SOLAR_FOR_INVERTER_HEADROOM_KW
-            and charging_at_max_rate(battery_power_kw, max_battery_charge_kw)
-        ):
-            return a + max(0.0, inverter_size_kw - solar_production_kw)
-    return a
+    balance, headroom = _instant_surplus_parts(
+        solar_production_kw,
+        house_consumption_kw,
+        battery_power_kw,
+        inverter_size_kw,
+        max_battery_charge_kw,
+    )
+    return max(0.0, balance) + headroom
 
 
 def strategic_waste_cap_kw(model: EnergyModel) -> float:
@@ -276,10 +303,15 @@ def night_spread_cap_kw(model: EnergyModel) -> float:
     return max(0.0, usable / hours)
 
 
-def _battery_discharge_headroom_kw(model: EnergyModel) -> float:
+def _battery_discharge_headroom_kw(
+    model: EnergyModel, on_learned_kw: float = 0.0
+) -> float:
     """
     kW margin before hitting operational discharge ceiling (max kW × (1 - headroom)).
     When not discharging, returns a large cap (not binding).
+
+    on_learned_kw is added back so the result is a total-consumer allowance: the
+    remaining headroom for new consumers is unchanged.
     """
     discharge_kw = max(0.0, model.battery_power_kw)
     if discharge_kw <= 0.01:
@@ -290,7 +322,7 @@ def _battery_discharge_headroom_kw(model: EnergyModel) -> float:
     if operational_ceiling_kw <= 0:
         return CONSUMER_BUDGET_MARGIN_LARGE_CAP_KW
 
-    return max(0.0, operational_ceiling_kw - discharge_kw)
+    return max(0.0, operational_ceiling_kw - discharge_kw + max(0.0, on_learned_kw))
 
 
 def marginal_battery_load_fraction(
@@ -375,11 +407,49 @@ def fits_discharge_ceiling_after_extra(
     return projected + safety - ceiling <= 1e-6
 
 
+def learned_on_load_kw(
+    consumers_ordered: list[str],
+    learned_kw: dict[str, float],
+    currently_on: set[str] | frozenset[str],
+) -> float:
+    """Learned kW of the listed consumers that are currently on."""
+    return sum(
+        max(0.0, float(learned_kw[e]))
+        for e in consumers_ordered
+        if e in currently_on and e in learned_kw
+    )
+
+
+def committed_learned_kw(
+    consumers_ordered: list[str],
+    learned_kw: dict[str, float],
+    target: set[str] | frozenset[str],
+    currently_on: set[str] | frozenset[str],
+) -> float:
+    """
+    Learned kW already claimed from the total budget: selected consumers plus any
+    on consumer left out of the target (it is still drawing power).
+    """
+    return sum(
+        max(0.0, float(learned_kw[e]))
+        for e in consumers_ordered
+        if e in learned_kw and (e in target or e in currently_on)
+    )
+
+
 def compute_raw_budget_kw(
     model: EnergyModel,
     inverter_size_kw: float,
+    on_learned_kw: float = 0.0,
 ) -> ConsumerBudgetCeilings:
-    """Compose ceiling components; caller takes min(...) for raw budget."""
+    """
+    Compose ceiling components; caller takes min(...) for raw budget.
+
+    on_learned_kw: learned kW of consumers already on. Their load is inside
+    house_consumption_kw, so it is added back to the instant and discharge ceilings.
+    A deficit (house above available PV) is subtracted before that add-back.
+    """
+    on_kw = max(0.0, float(on_learned_kw))
     max_charge = float(getattr(model, "max_battery_charge_kw", 0.0))
     solar = float(model.solar_production_kw)
     house = float(model.house_consumption_kw)
@@ -388,13 +458,15 @@ def compute_raw_budget_kw(
     fc_hour = float(getattr(model, "forecast_current_hour_kw", 0.0) or 0.0)
     fc_arg: float | None = fc_hour if fc_hour > 0 else None
 
-    instant = compute_instant_surplus_kw(
+    balance, headroom = _instant_surplus_parts(
         solar,
         house,
         batt_p,
         inverter_size_kw,
         max_battery_charge_kw=max_charge,
     )
+    instant = max(0.0, balance) + headroom + max(0.0, on_kw + min(0.0, balance))
+    available_solar = solar
     # Full-battery clip: measured PV≈house so sensor surplus is ~0; use forecast−house.
     if full_battery_clipping(
         battery_soc_percent=soc,
@@ -403,14 +475,17 @@ def compute_raw_budget_kw(
         house_consumption_kw=house,
         forecast_current_hour_kw=fc_arg,
     ):
-        instant = max(instant, full_battery_clip_headroom_kw(
+        available_solar = max(solar, fc_hour)
+        clip_headroom = full_battery_clip_headroom_kw(
             house_consumption_kw=house,
             forecast_current_hour_kw=fc_hour,
-        ))
+        )
+        clip_deficit = max(0.0, house - fc_hour)
+        instant = max(instant, clip_headroom + max(0.0, on_kw - clip_deficit))
 
     strategic = strategic_waste_cap_kw(model)
     night_sp = night_spread_cap_kw(model)
-    discharge = _battery_discharge_headroom_kw(model)
+    discharge = _battery_discharge_headroom_kw(model, on_kw)
     blocked = solar_absorption_blocked(
         solar_production_kw=solar,
         house_consumption_kw=house,
@@ -425,6 +500,8 @@ def compute_raw_budget_kw(
         night_spread_kw=round(night_sp, 3),
         discharge_kw=round(discharge, 3),
         solar_absorption_blocked=blocked,
+        available_solar_kw=available_solar,
+        on_learned_kw=round(on_kw, 3),
     )
 
 
@@ -445,22 +522,47 @@ def compose_raw_budget_kw(
     Discharge ceiling is ignored (non-binding) when extra load is expected to be served
     from PV (marginal_battery ~ 0) and battery is not discharging.
     """
+    _, value = _binding_ceiling(
+        ceilings,
+        marginal_battery_per_kw=marginal_battery_per_kw,
+        battery_discharging_kw=battery_discharging_kw,
+    )
+    return max(0.0, value)
+
+
+def _binding_ceiling(
+    ceilings: ConsumerBudgetCeilings,
+    *,
+    marginal_battery_per_kw: float,
+    battery_discharging_kw: float,
+) -> tuple[str, float]:
     use_discharge = (
         marginal_battery_per_kw > _BATTERY_LOAD_MARGIN
         or battery_discharging_kw > 0.05
     )
     d = ceilings.discharge_kw if use_discharge else CONSUMER_BUDGET_MARGIN_LARGE_CAP_KW
-    if ceilings.solar_absorption_blocked:
-        return max(0.0, min(float(ceilings.instant_kw), d))
-    return max(
-        0.0,
-        min(
-            ceilings.instant_kw,
-            ceilings.strategic_kw,
-            ceilings.night_spread_kw,
-            d,
-        ),
-    )
+    candidates = [("instant", float(ceilings.instant_kw))]
+    if not ceilings.solar_absorption_blocked:
+        candidates += [
+            ("strategic", float(ceilings.strategic_kw)),
+            ("night_spread", float(ceilings.night_spread_kw)),
+        ]
+    candidates.append(("discharge", float(d)))
+    return min(candidates, key=lambda c: c[1])
+
+
+def binding_budget_limit(
+    ceilings: ConsumerBudgetCeilings,
+    *,
+    marginal_battery_per_kw: float,
+    battery_discharging_kw: float,
+) -> str:
+    """Name of the ceiling that limits the composed budget (for diagnostics)."""
+    return _binding_ceiling(
+        ceilings,
+        marginal_battery_per_kw=marginal_battery_per_kw,
+        battery_discharging_kw=battery_discharging_kw,
+    )[0]
 
 
 def apply_hysteresis(
@@ -498,14 +600,20 @@ def select_learned_consumers(
     max_battery_discharge_kw: float | None = None,
     currently_on: set[str] | frozenset[str] | None = None,
     exclude_ids: set[str] | frozenset[str] | None = None,
+    skip_reasons: dict[str, str] | None = None,
 ) -> set[str]:
     """
     Greedy selection under budget + discharge gates.
 
+    budget_kw is the total allowance for all learned consumers, on and off.
+
     Two passes (each in config priority order):
       1) Keep currently-on learned consumers that still fit — avoids shedding a working
          load just to reserve budget for a higher-priority consumer that is off (or stuck).
-      2) Fill remaining budget with off consumers by priority.
+      2) Fill remaining budget with off consumers by priority. On consumers that did not
+         fit still hold their share, since they keep drawing until they are turned off.
+
+    ``skip_reasons``, when given, is filled with why each learned consumer was left out.
 
     ``exclude_ids`` skips consumers entirely (e.g. turn-on cooldown after no-effect), so
     they do not hold budget slots while they cannot be started.
@@ -532,6 +640,11 @@ def select_learned_consumers(
 
     safety = max(0.0, float(CONSUMER_DISCHARGE_HEADROOM_SAFETY_KW))
 
+    def _skip(eid: str, reason: str) -> bool:
+        if skip_reasons is not None:
+            skip_reasons[eid] = reason
+        return False
+
     def _try_add(eid: str) -> bool:
         nonlocal total_learned
         if eid in selected or eid in exclude:
@@ -540,7 +653,7 @@ def select_learned_consumers(
         if kw is None or eid not in learned_kw:
             return False
         if total_learned + kw - budget > 1e-6:
-            return False
+            return _skip(eid, "over_budget")
         if use_projected:
             tentative = selected | {eid}
             extra_new = sum(
@@ -554,11 +667,11 @@ def select_learned_consumers(
                 extra_load_kw=extra_new,
                 safety_kw=safety,
             ):
-                return False
+                return _skip(eid, "discharge_ceiling")
         else:
             load_on_battery = (total_learned + kw) * m
             if load_on_battery + safety - d_head > 1e-6:
-                return False
+                return _skip(eid, "discharge_ceiling")
         selected.add(eid)
         total_learned += kw
         return True
@@ -566,6 +679,9 @@ def select_learned_consumers(
     for eid in consumers_ordered:
         if eid in on:
             _try_add(eid)
+    for eid in consumers_ordered:
+        if eid in on and eid not in selected and eid in learned_kw:
+            total_learned += max(0.0, float(learned_kw[eid]))
     for eid in consumers_ordered:
         if eid not in on:
             _try_add(eid)

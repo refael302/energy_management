@@ -228,3 +228,75 @@ def test_discharge_shed_uses_min_off_floor(lm_mod) -> None:
     until = mgr._turn_on_blocked_until_utc["switch.dvd"]
     remaining = (until - datetime.now(timezone.utc)).total_seconds()
     assert remaining >= DISCHARGE_SHED_COOLDOWN_SEC - 2
+
+
+def test_unlearned_budget_subtracts_on_learned_consumers(lm_mod) -> None:
+    async def _run() -> None:
+        hass = _FakeHass()
+        hass.states.set("switch.a", "on")
+        hass.states.set("switch.u", "off")
+        mgr = lm_mod.LoadManager(hass, ["switch.a", "switch.u"], [], delay_minutes=5)
+
+        def ctx(budget: float):
+            return lm_mod.WastingContext(
+                consumers_ordered=["switch.a", "switch.u"],
+                learned_kw={"switch.a": 2.0},
+                learned_target={"switch.a"},
+                discharge_headroom_kw=80.0,
+                marginal_battery_per_kw=0.0,
+                solar_production_kw=10.0,
+                house_consumption_kw=3.0,
+                max_battery_discharge_kw=10.0,
+                currently_on=frozenset({"switch.a"}),
+                effective_budget_kw=budget,
+            )
+
+        await mgr._apply_wasting_budget(ctx(3.0), None)
+        assert hass.states.get("switch.u").state == "off"
+        await mgr._apply_wasting_budget(ctx(4.0), None)
+        assert hass.states.get("switch.u").state == "on"
+
+    asyncio.run(_run())
+
+
+def test_turn_on_stall_logs_reason_throttled(lm_mod, monkeypatch) -> None:
+    events: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    async def _log(*a: Any, **k: Any) -> None:
+        events.append((a, k))
+
+    monkeypatch.setattr(lm_mod, "async_log_event", _log)
+
+    class _DC:
+        def merge_action_context(self, **kw: Any) -> dict[str, Any]:
+            return {"mode_reason": "x", **kw}
+
+    async def _run() -> None:
+        hass = _FakeHass()
+        hass.states.set("switch.a", "on")
+        hass.states.set("switch.b", "off")
+        mgr = lm_mod.LoadManager(
+            hass, ["switch.a", "switch.b"], [], delay_minutes=5, integration_entry_id="e1"
+        )
+        ctx = lm_mod.WastingContext(
+            consumers_ordered=["switch.a", "switch.b"],
+            learned_kw={"switch.a": 2.0, "switch.b": 2.0},
+            learned_target={"switch.a"},
+            discharge_headroom_kw=80.0,
+            marginal_battery_per_kw=0.0,
+            currently_on=frozenset({"switch.a"}),
+            effective_budget_kw=3.0,
+            skip_reasons={"switch.b": "over_budget"},
+            budget_limit="instant",
+        )
+        await mgr._apply_wasting_budget(ctx, None, decision_context=_DC())
+        await mgr._apply_wasting_budget(ctx, None, decision_context=_DC())
+        assert len(events) == 1
+        args, kwargs = events[0]
+        assert args[4] == "consumer_turn_on_skipped"
+        assert args[6]["entity_id"] == "switch.b"
+        assert args[6]["reason_code"] == "over_budget"
+        assert args[6]["remaining_budget_kw"] == "1"
+        assert kwargs["integration_alerts"] is False
+
+    asyncio.run(_run())
