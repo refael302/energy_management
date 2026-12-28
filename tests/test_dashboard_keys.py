@@ -87,3 +87,18 @@ def test_dashboard_uses_unique_id_overrides_not_data_keys():
     assert '"battery_runtime_hours"' not in js
     assert '"battery_time_to_full_hours"' not in js
     assert '"consumer_total_actual_power_kw"' not in js
+
+
+def test_forecast_chart_reads_existing_hourly_attributes():
+    """The forecast chart plots the hourly series exposed on the forecast sensors."""
+    js = (ROOT / "frontend" / "energy-manager-dashboard.js").read_text(encoding="utf-8")
+    sensors = (ROOT / "entities" / "sensors.py").read_text(encoding="utf-8")
+    assert "energy-manager-forecast-chart" in js
+    for attr in (
+        "hourly_forecast_today_full",
+        "forecast_today_hourly_times_iso",
+        "hourly_forecast",
+        "forecast_tomorrow_hourly_times_iso",
+    ):
+        assert f'"{attr}"' in sensors
+        assert f".{attr}" in js
