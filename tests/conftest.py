@@ -40,6 +40,7 @@ def _ensure_energy_manager_pkg() -> None:
     sys.modules["energy_manager.engine.policy"] = pol
 
     load_file("energy_manager.const", em_root / "const.py")
+    load_file("energy_manager.settings_store", em_root / "settings_store.py")
     load_file("energy_manager.engine.baseline_integrals", eng_root / "baseline_integrals.py")
     load_file("energy_manager.engine.energy_model", eng_root / "energy_model.py")
     load_file(
