@@ -23,10 +23,13 @@ from .const import (
     CONF_CONSUMERS,
     DOMAIN,
 )
+from .settings_store import SettingsError, apply_settings, public_settings, referenced_entities
 
 _LOGGER = logging.getLogger(__name__)
 
 WS_TYPE_DASHBOARD_MAP = f"{DOMAIN}/dashboard_map"
+WS_TYPE_SETTINGS_GET = f"{DOMAIN}/settings_get"
+WS_TYPE_SETTINGS_SET = f"{DOMAIN}/settings_set"
 _FRONTEND_DIR = Path(__file__).parent / "frontend"
 _STRATEGY_FILE = "energy-manager-dashboard.js"
 _FLAG = f"{DOMAIN}_dashboard_registered"
@@ -86,6 +89,62 @@ def _ws_dashboard_map(hass, connection, msg) -> None:
     connection.send_result(msg["id"], {"entries": build_dashboard_map(hass)})
 
 
+def _entry_or_error(hass, connection, msg):
+    entry = hass.config_entries.async_get_entry(msg["entry_id"])
+    if entry is None or entry.domain != DOMAIN:
+        connection.send_error(msg["id"], "not_found", "Energy Manager entry not found")
+        return None
+    return entry
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): WS_TYPE_SETTINGS_GET,
+        vol.Required("entry_id"): str,
+    }
+)
+@websocket_api.require_admin
+@callback
+def _ws_settings_get(hass, connection, msg) -> None:
+    entry = _entry_or_error(hass, connection, msg)
+    if entry is None:
+        return
+    merged = {**entry.data, **(entry.options or {})}
+    connection.send_result(msg["id"], {"settings": public_settings(merged)})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): WS_TYPE_SETTINGS_SET,
+        vol.Required("entry_id"): str,
+        vol.Required("settings"): dict,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def _ws_settings_set(hass, connection, msg) -> None:
+    entry = _entry_or_error(hass, connection, msg)
+    if entry is None:
+        return
+    merged = {**entry.data, **(entry.options or {})}
+    try:
+        updated = apply_settings(merged, msg["settings"])
+    except SettingsError as err:
+        connection.send_error(msg["id"], err.code, err.code)
+        return
+    missing = [
+        entity_id
+        for entity_id in referenced_entities(updated)
+        if hass.states.get(entity_id) is None
+    ]
+    if missing:
+        connection.send_error(msg["id"], "unknown_entity", missing[0])
+        return
+    # Same store as the options flow: options overlay entry.data.
+    hass.config_entries.async_update_entry(entry, options=updated)
+    connection.send_result(msg["id"], {"settings": public_settings(updated)})
+
+
 async def async_register_dashboard(hass: HomeAssistant) -> None:
     """Serve the strategy JS, auto-load it in the frontend, add websocket API (once)."""
     if hass.data.get(_FLAG):
@@ -93,6 +152,8 @@ async def async_register_dashboard(hass: HomeAssistant) -> None:
     hass.data[_FLAG] = True
     try:
         websocket_api.async_register_command(hass, _ws_dashboard_map)
+        websocket_api.async_register_command(hass, _ws_settings_get)
+        websocket_api.async_register_command(hass, _ws_settings_set)
     except Exception:  # noqa: BLE001
         _LOGGER.exception("Energy Manager: websocket registration failed")
     try:

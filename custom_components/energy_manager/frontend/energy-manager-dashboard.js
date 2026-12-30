@@ -11,7 +11,7 @@
  */
 
 /** Bump with manifest version so a loaded file can be verified in the UI. */
-const UI_VERSION = "1.19.14";
+const UI_VERSION = "1.19.15";
 
 const TXT = {
   en: {
@@ -21,6 +21,7 @@ const TXT = {
     graphs: "Graphs",
     consumers: "Consumers",
     controls: "Controls",
+    settings: "Settings",
     status: "Status",
     now: "Right now",
     today: "Today",
@@ -86,6 +87,7 @@ const TXT = {
     graphs: "גרפים",
     consumers: "צרכנים",
     controls: "שליטה",
+    settings: "הגדרות",
     status: "מצב",
     now: "כרגע",
     today: "היום",
@@ -929,6 +931,372 @@ const forecastChart = (t, map) => {
   ];
 };
 
+const SETTINGS_TAG = "energy-manager-settings-card";
+
+const SETTINGS_TXT = {
+  en: {
+    adminOnly: "Only an administrator can view and change these settings.",
+    loadFailed: "Could not load settings.",
+    save: "Save",
+    saved: "Saved. Energy Manager is reloading.",
+    saveFailed: "Save failed.",
+    sensors: "Sensors",
+    forecast: "Forecast and battery",
+    strings: "PV strings",
+    consumers: "Consumers",
+    extra: "Shutdown lists",
+    telegram: "Telegram",
+    location: "Forecast location",
+    batterySoc: "Battery SOC sensor",
+    batteryPower: "Battery power sensor",
+    solar: "Solar production sensor",
+    house: "House consumption sensor",
+    capacity: "Battery capacity (kWh)",
+    pr: "Forecast performance ratio",
+    inverter: "Inverter AC limit (kW, 0 = off)",
+    maxDischarge: "Max discharge power (kW, 0 = learned)",
+    maxCharge: "Max charge power (kW, 0 = learned)",
+    invert: "Invert battery power sign",
+    verbose: "Show extra battery-horizon details",
+    size: "Capacity (kW)",
+    tilt: "Tilt (°)",
+    azimuth: "Azimuth (°)",
+    azimuthHelp: "0 = south, -90 = east, 90 = west, ±180 = north.",
+    stringN: "String",
+    switch: "Switch",
+    powerSensor: "Power sensor (optional)",
+    addConsumer: "Add consumer",
+    remove: "Remove",
+    up: "Up",
+    down: "Down",
+    lights: "Turn off in emergency saving, one entity per line",
+    recommended: "Recommend turning off when battery is low, one entity per line",
+    enabled: "Enable Telegram alerts",
+    token: "Bot token",
+    tokenSet: "A token is already saved. Leave empty to keep it.",
+    tokenMissing: "Paste the bot token.",
+    chatIds: "Chat IDs",
+    notify: "Notifications",
+    notifyAll: "All",
+    notifyEmergency: "Emergency only",
+    interval: "Minimum seconds between identical alerts",
+    commands: "Enable bot commands",
+    none: "—",
+  },
+  he: {
+    adminOnly: "רק מנהל יכול לראות ולשנות את ההגדרות.",
+    loadFailed: "לא ניתן לטעון את ההגדרות.",
+    save: "שמירה",
+    saved: "נשמר. Energy Manager נטען מחדש.",
+    saveFailed: "השמירה נכשלה.",
+    sensors: "חיישנים",
+    forecast: "תחזית וסוללה",
+    strings: "סטרינגים סולאריים",
+    consumers: "צרכנים",
+    extra: "רשימות כיבוי",
+    telegram: "טלגרם",
+    location: "מיקום לתחזית",
+    batterySoc: "חיישן מצב טעינת סוללה",
+    batteryPower: "חיישן הספק סוללה",
+    solar: "חיישן ייצור סולארי",
+    house: "חיישן צריכת בית",
+    capacity: "קיבולת סוללה (kWh)",
+    pr: "מקדם ביצועים לתחזית",
+    inverter: "מגבלת ממיר AC (kW, 0 = כבוי)",
+    maxDischarge: "הספק פריקה מקסימלי (kW, 0 = נלמד)",
+    maxCharge: "הספק טעינה מקסימלי (kW, 0 = נלמד)",
+    invert: "היפוך סימן הספק סוללה",
+    verbose: "הצגת פרטי אופק סוללה נוספים",
+    size: "כמות מותקנת (kW)",
+    tilt: "הטיה (°)",
+    azimuth: "אזימוט (°)",
+    azimuthHelp: "0 = דרום, ‎-90 = מזרח, 90 = מערב, ‎±180 = צפון.",
+    stringN: "סטרינג",
+    switch: "מתג",
+    powerSensor: "חיישן הספק (אופציונלי)",
+    addConsumer: "הוספת צרכן",
+    remove: "הסרה",
+    up: "למעלה",
+    down: "למטה",
+    lights: "כיבוי בחיסכון קיצוני, ישות אחת בכל שורה",
+    recommended: "המלצה לכבות כשהסוללה נמוכה, ישות אחת בכל שורה",
+    enabled: "הפעלת התראות טלגרם",
+    token: "טוקן הבוט",
+    tokenSet: "טוקן כבר שמור. השאר ריק כדי להשאיר אותו.",
+    tokenMissing: "הדבק את טוקן הבוט.",
+    chatIds: "מזהי צ'אט",
+    notify: "התראות",
+    notifyAll: "הכל",
+    notifyEmergency: "חירום בלבד",
+    interval: "מינימום שניות בין התראות זהות",
+    commands: "הפעלת פקודות בוט",
+    none: "—",
+  },
+};
+
+const settingsText = (hass) => {
+  const lang = ((hass && (hass.language || (hass.locale && hass.locale.language))) || "en").toLowerCase();
+  return SETTINGS_TXT[lang.startsWith("he") || lang === "iw" ? "he" : "en"];
+};
+
+const SETTINGS_CSS = `
+  :host { display: block; }
+  ha-card { display: block; padding: 16px; }
+  h2 { margin: 18px 0 8px; font-size: 1.05em; font-weight: 500; }
+  h2:first-child { margin-top: 0; }
+  label { display: block; margin: 8px 0; font-size: 14px; }
+  label span { display: block; margin-bottom: 4px; color: var(--secondary-text-color); }
+  input, select, textarea {
+    width: 100%; box-sizing: border-box; font: inherit; padding: 8px;
+    border: 1px solid var(--divider-color, #888); border-radius: 8px;
+    background: var(--card-background-color, #fff); color: var(--primary-text-color);
+  }
+  textarea { min-height: 72px; }
+  .row { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
+  .consumer { display: grid; grid-template-columns: 1fr 1fr auto; gap: 8px; align-items: end; margin-bottom: 8px; }
+  .actions { display: flex; gap: 4px; }
+  button { font: inherit; padding: 8px 12px; border-radius: 8px; border: 1px solid var(--divider-color, #888); background: none; color: var(--primary-text-color); }
+  button.primary { background: var(--primary-color, #03a9f4); color: var(--text-primary-color, #fff); border-color: transparent; }
+  .check { display: flex; align-items: center; gap: 8px; }
+  .check input { width: auto; }
+  .note, .status { color: var(--secondary-text-color); font-size: 13px; }
+  .status { margin-top: 8px; }
+  @media (max-width: 700px) {
+    .row, .consumer { grid-template-columns: 1fr; }
+  }
+`;
+
+class EnergyManagerSettingsCard extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this._settings = null;
+    this._status = "";
+    this._loading = false;
+  }
+
+  setConfig(config) {
+    if (!config || !config.entry_id) throw new Error("entry_id is required");
+    this._config = config;
+  }
+
+  set hass(hass) {
+    this._hass = hass;
+    if (!this._config || this._loading || this._settings) return;
+    this._load();
+  }
+
+  getCardSize() {
+    return 12;
+  }
+
+  async _load() {
+    if (!this._hass || !this._hass.user || !this._hass.user.is_admin) {
+      this._status = settingsText(this._hass).adminOnly;
+      this._render();
+      return;
+    }
+    this._loading = true;
+    try {
+      const res = await this._hass.callWS({
+        type: "energy_manager/settings_get",
+        entry_id: this._config.entry_id,
+      });
+      this._settings = res.settings;
+      this._status = "";
+    } catch (err) {
+      this._status = settingsText(this._hass).loadFailed;
+    }
+    this._loading = false;
+    this._render();
+  }
+
+  _entities(domains) {
+    const states = (this._hass && this._hass.states) || {};
+    return Object.keys(states)
+      .filter((id) => domains.includes(id.split(".")[0]))
+      .sort();
+  }
+
+  _options(domains, current, allowEmpty) {
+    const t = settingsText(this._hass);
+    const ids = this._entities(domains);
+    if (current && !ids.includes(current)) ids.unshift(current);
+    const empty = allowEmpty ? `<option value="">${t.none}</option>` : "";
+    return (
+      empty +
+      ids
+        .map((id) => {
+          const name = this._hass.states[id] && this._hass.states[id].attributes.friendly_name;
+          const label = name ? `${name} (${id})` : id;
+          return `<option value="${id}"${id === current ? " selected" : ""}>${label}</option>`;
+        })
+        .join("")
+    );
+  }
+
+  _field(name, label, value, type) {
+    return `<label><span>${label}</span><input name="${name}" type="${type || "text"}" value="${value ?? ""}"></label>`;
+  }
+
+  _render() {
+    const root = this.shadowRoot;
+    const t = settingsText(this._hass);
+    const s = this._settings;
+    if (!s) {
+      root.innerHTML = `<style>${SETTINGS_CSS}</style><ha-card><div class="status">${this._status || ""}</div></ha-card>`;
+      return;
+    }
+    const strings = (s.strings || [])
+      .map(
+        (row, i) => `
+        <h2>${t.stringN} ${i + 1}</h2>
+        <div class="row">
+          ${this._field(`string_${i}_size`, t.size, row.system_size_kw, "number")}
+          ${this._field(`string_${i}_tilt`, t.tilt, row.tilt, "number")}
+          ${this._field(`string_${i}_azimuth`, t.azimuth, row.azimuth, "number")}
+        </div>`
+      )
+      .join("");
+    const consumers = (s.consumers || [])
+      .map(
+        (row, i) => `
+        <div class="consumer" data-index="${i}">
+          <label><span>${t.switch}</span><select name="consumer_switch_${i}">${this._options(["switch", "input_boolean"], row.switch_entity_id, false)}</select></label>
+          <label><span>${t.powerSensor}</span><select name="consumer_sensor_${i}">${this._options(["sensor"], row.power_sensor_entity_id || "", true)}</select></label>
+          <div class="actions">
+            <button type="button" data-move="${i}" data-dir="-1">${t.up}</button>
+            <button type="button" data-move="${i}" data-dir="1">${t.down}</button>
+            <button type="button" data-remove="${i}">${t.remove}</button>
+          </div>
+        </div>`
+      )
+      .join("");
+    root.innerHTML = `
+      <style>${SETTINGS_CSS}</style>
+      <ha-card>
+        <form>
+          <h2>${t.sensors}</h2>
+          <label><span>${t.batterySoc}</span><select name="battery_soc_sensor">${this._options(["sensor"], s.battery_soc_sensor, false)}</select></label>
+          <label><span>${t.batteryPower}</span><select name="battery_power_sensor">${this._options(["sensor"], s.battery_power_sensor, false)}</select></label>
+          <label><span>${t.solar}</span><select name="solar_production_sensor">${this._options(["sensor"], s.solar_production_sensor, false)}</select></label>
+          <label><span>${t.house}</span><select name="house_consumption_sensor">${this._options(["sensor"], s.house_consumption_sensor, false)}</select></label>
+          <h2>${t.forecast}</h2>
+          ${this._field("battery_capacity", t.capacity, s.battery_capacity, "number")}
+          ${this._field("forecast_pr", t.pr, s.forecast_pr, "number")}
+          ${this._field("inverter_size_kw", t.inverter, s.inverter_size_kw, "number")}
+          ${this._field("max_battery_discharge_power_kw", t.maxDischarge, s.max_battery_discharge_power_kw, "number")}
+          ${this._field("max_battery_charge_power_kw", t.maxCharge, s.max_battery_charge_power_kw, "number")}
+          <label class="check"><input name="invert_battery_power" type="checkbox"${s.invert_battery_power ? " checked" : ""}>${t.invert}</label>
+          <label class="check"><input name="battery_horizon_verbose_attributes" type="checkbox"${s.battery_horizon_verbose_attributes ? " checked" : ""}>${t.verbose}</label>
+          <div class="note">${t.location}: ${s.latitude ?? "—"}, ${s.longitude ?? "—"}</div>
+          <h2>${t.strings}</h2>
+          <div class="note">${t.azimuthHelp}</div>
+          ${strings}
+          <h2>${t.consumers}</h2>
+          ${consumers}
+          <button type="button" data-add="1">${t.addConsumer}</button>
+          <h2>${t.extra}</h2>
+          <label><span>${t.lights}</span><textarea name="lights_to_turn_off">${(s.lights_to_turn_off || []).join("\n")}</textarea></label>
+          <label><span>${t.recommended}</span><textarea name="recommended_to_turn_off">${(s.recommended_to_turn_off || []).join("\n")}</textarea></label>
+          <h2>${t.telegram}</h2>
+          <label class="check"><input name="telegram_enabled" type="checkbox"${s.telegram_enabled ? " checked" : ""}>${t.enabled}</label>
+          <label><span>${t.token}</span><input name="telegram_bot_token" type="password" autocomplete="off" placeholder="${s.telegram_token_set ? t.tokenSet : t.tokenMissing}"></label>
+          ${this._field("telegram_chat_ids", t.chatIds, s.telegram_chat_ids, "text")}
+          <label><span>${t.notify}</span><select name="telegram_notify_mode">
+            <option value="all"${s.telegram_notify_mode === "all" ? " selected" : ""}>${t.notifyAll}</option>
+            <option value="emergency"${s.telegram_notify_mode === "emergency" ? " selected" : ""}>${t.notifyEmergency}</option>
+          </select></label>
+          ${this._field("telegram_min_interval_sec", t.interval, s.telegram_min_interval_sec, "number")}
+          <label class="check"><input name="telegram_commands_enabled" type="checkbox"${s.telegram_commands_enabled ? " checked" : ""}>${t.commands}</label>
+          <p><button class="primary" type="submit">${t.save}</button></p>
+          <div class="status">${this._status || ""}</div>
+        </form>
+      </ha-card>`;
+    const form = root.querySelector("form");
+    form.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      this._save(form);
+    });
+    root.querySelector("[data-add]").addEventListener("click", () => {
+      this._read(form);
+      this._settings.consumers.push({ switch_entity_id: "", power_sensor_entity_id: "" });
+      this._render();
+    });
+    root.querySelectorAll("[data-remove]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this._read(form);
+        this._settings.consumers.splice(Number(btn.dataset.remove), 1);
+        this._render();
+      });
+    });
+    root.querySelectorAll("[data-move]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this._read(form);
+        const i = Number(btn.dataset.move);
+        const j = i + Number(btn.dataset.dir);
+        const rows = this._settings.consumers;
+        if (j < 0 || j >= rows.length) return;
+        const tmp = rows[i];
+        rows[i] = rows[j];
+        rows[j] = tmp;
+        this._render();
+      });
+    });
+  }
+
+  _read(form) {
+    const s = this._settings;
+    const val = (name) => form.elements[name].value;
+    const checked = (name) => form.elements[name].checked;
+    s.battery_soc_sensor = val("battery_soc_sensor");
+    s.battery_power_sensor = val("battery_power_sensor");
+    s.solar_production_sensor = val("solar_production_sensor");
+    s.house_consumption_sensor = val("house_consumption_sensor");
+    s.battery_capacity = val("battery_capacity");
+    s.forecast_pr = val("forecast_pr");
+    s.inverter_size_kw = val("inverter_size_kw");
+    s.max_battery_discharge_power_kw = val("max_battery_discharge_power_kw");
+    s.max_battery_charge_power_kw = val("max_battery_charge_power_kw");
+    s.invert_battery_power = checked("invert_battery_power");
+    s.battery_horizon_verbose_attributes = checked("battery_horizon_verbose_attributes");
+    s.strings = [0, 1].map((i) => ({
+      system_size_kw: val(`string_${i}_size`),
+      tilt: val(`string_${i}_tilt`),
+      azimuth: val(`string_${i}_azimuth`),
+    }));
+    s.consumers = s.consumers.map((_, i) => ({
+      switch_entity_id: val(`consumer_switch_${i}`),
+      power_sensor_entity_id: val(`consumer_sensor_${i}`),
+    }));
+    s.lights_to_turn_off = val("lights_to_turn_off").split(/\s+/).filter(Boolean);
+    s.recommended_to_turn_off = val("recommended_to_turn_off").split(/\s+/).filter(Boolean);
+    s.telegram_enabled = checked("telegram_enabled");
+    s.telegram_bot_token = val("telegram_bot_token");
+    s.telegram_chat_ids = val("telegram_chat_ids");
+    s.telegram_notify_mode = val("telegram_notify_mode");
+    s.telegram_min_interval_sec = val("telegram_min_interval_sec");
+    s.telegram_commands_enabled = checked("telegram_commands_enabled");
+  }
+
+  async _save(form) {
+    const t = settingsText(this._hass);
+    this._read(form);
+    try {
+      const res = await this._hass.callWS({
+        type: "energy_manager/settings_set",
+        entry_id: this._config.entry_id,
+        settings: this._settings,
+      });
+      this._settings = res.settings;
+      this._status = t.saved;
+    } catch (err) {
+      this._status = `${t.saveFailed} ${err && err.message ? err.message : ""}`.trim();
+    }
+    this._render();
+  }
+}
+
 class EnergyManagerDashboardStrategy extends HTMLElement {
   static async generate(config, hass) {
     const t = pick(hass);
@@ -1143,6 +1511,25 @@ class EnergyManagerDashboardStrategy extends HTMLElement {
             ...(diagCards.length ? [{ type: "grid", cards: diagCards }] : []),
           ],
         },
+        {
+          title: t.settings,
+          path: "settings",
+          icon: "mdi:cog",
+          type: "sections",
+          max_columns: 1,
+          sections: [
+            {
+              type: "grid",
+              cards: [
+                {
+                  type: `custom:${SETTINGS_TAG}`,
+                  entry_id: entry.entry_id,
+                  grid_options: { columns: "full" },
+                },
+              ],
+            },
+          ],
+        },
       ],
     };
   }
@@ -1150,6 +1537,9 @@ class EnergyManagerDashboardStrategy extends HTMLElement {
 
 if (!customElements.get(FORECAST_CHART_TAG)) {
   customElements.define(FORECAST_CHART_TAG, EnergyManagerForecastChart);
+}
+if (!customElements.get(SETTINGS_TAG)) {
+  customElements.define(SETTINGS_TAG, EnergyManagerSettingsCard);
 }
 if (!customElements.get("ll-strategy-energy-manager")) {
   customElements.define("ll-strategy-energy-manager", EnergyManagerDashboardStrategy);
